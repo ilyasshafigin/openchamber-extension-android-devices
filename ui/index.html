@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Android Devices</title>
+  <style>
+    :root { color-scheme: light dark; }
+    * { box-sizing: border-box; }
+    body { margin: 0; overflow-y: auto; background: var(--oc-bg); color: var(--oc-fg); font: 13px/1.35 system-ui, sans-serif; }
+    .dock { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding: 6px 8px; border-bottom: 1px solid var(--oc-border); }
+    select, button { color: var(--oc-fg); font: inherit; }
+    select { flex: 0 1 190px; min-width: 100px; max-width: 190px; height: 30px; padding: 0 6px; border: 1px solid var(--oc-border); border-radius: var(--oc-radius, 6px); background: var(--oc-elevated, var(--oc-bg)); }
+    #quality { flex: none; min-width: 0; width: 62px; }
+    button { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; flex: none; padding: 0; border: 0; border-radius: var(--oc-radius, 6px); background: transparent; cursor: pointer; }
+    button:hover:not(:disabled) { background: var(--oc-hover); }
+    [hidden] { display: none !important; }
+    button:disabled, select:disabled { opacity: .5; cursor: not-allowed; }
+    button:focus-visible, select:focus-visible { outline: 2px solid var(--oc-focus, var(--oc-primary)); outline-offset: 2px; }
+    #start { color: var(--oc-success-text, #16803c); }
+    #stop { color: var(--oc-error-text, #d12638); }
+    #simulator-stop, #avd-power[data-action="stop"] { color: var(--oc-error-text, #d12638); }
+    .group { display: inline-flex; align-items: center; gap: 2px; flex: none; }
+    .separator { width: 1px; height: 18px; margin: 0 2px; flex: none; background: var(--oc-border); }
+    .status { display: flex; align-items: center; gap: 6px; flex: 1 1 auto; justify-content: flex-end; min-width: 0; color: var(--oc-muted); font-size: 11px; overflow-wrap: anywhere; }
+    .status::before { content: ""; flex: none; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+    .status[data-status="live"] { color: var(--oc-success-text, var(--oc-fg)); }
+    .status[data-status="starting"] { color: var(--oc-warning-text, var(--oc-fg)); }
+    .status[data-status="error"] { color: var(--oc-error-text, var(--oc-fg)); }
+    .message { flex-basis: 100%; margin: 2px 0 0; color: var(--oc-muted); font-size: 11px; overflow-wrap: anywhere; }
+    .message:empty { display: none; }
+    .message.error { color: var(--oc-error-text, var(--oc-fg)); }
+    .agent-hint { flex-basis: 100%; margin: 0; color: var(--oc-muted); font-size: 11px; }
+    .agent-hint:empty { display: none; }
+    .agent-hint.error { color: var(--oc-error-text, var(--oc-fg)); }
+    .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+    @media (max-width: 370px) { .status { justify-content: flex-start; flex-basis: 100%; } }
+  </style>
+</head>
+<body>
+  <main class="dock" aria-label="Android screen controls">
+    <select id="device" aria-label="Android device"><option value="">Select a device</option></select>
+    <button id="refresh" type="button" aria-label="Refresh devices" title="Refresh devices"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20 11a8 8 0 1 1-2.3-5.6L20 8" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M20 4v4h-4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    <button id="avd-power" type="button" hidden aria-label="Start emulator" title="Start emulator"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3v9M7 5.5a8 8 0 1 0 10 0" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+    <select id="quality" aria-label="Mirror scale" aria-describedby="quality-description" title="Mirror scale applies to video and snapshots on Start or Restart."><option value="1">1:1</option><option value="2">1:2</option><option value="3">1:3</option></select>
+    <div id="mirror-controls" class="group" role="group" aria-label="Mirror controls" hidden>
+      <span class="separator" aria-hidden="true"></span>
+      <button id="start" type="button" aria-label="Start mirroring" aria-describedby="start-description" title="Start mirroring"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m7 4 13 8-13 8V4Z"/></svg></button>
+      <button id="stop" type="button" aria-label="Stop mirroring" title="Stop mirroring"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5.5" y="5.5" width="13" height="13" rx="1"/></svg></button>
+    </div>
+    <div id="simulator-controls" class="group" role="group" aria-label="Simulator controls" hidden>
+      <span class="separator" aria-hidden="true"></span>
+      <button id="simulator-stop" type="button" hidden aria-label="Power off owned simulator" title="Power off owned simulator"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3v9M7 5.5a8 8 0 1 0 10 0" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+    </div>
+    <span class="separator" aria-hidden="true"></span>
+    <div class="group" role="group" aria-label="Android navigation">
+      <button type="button" data-navigation="back" aria-label="Back" title="Back"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M15 5 8 12l7 7" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      <button type="button" data-navigation="home" aria-label="Home" title="Home"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="7" stroke="currentColor" stroke-width="2"/></svg></button>
+      <button type="button" data-navigation="recents" aria-label="Recents" title="Recents"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="5.5" y="5.5" width="13" height="13" rx="1.5" stroke="currentColor" stroke-width="2"/></svg></button>
+    </div>
+    <span class="separator" aria-hidden="true"></span>
+    <div class="group" role="group" aria-label="Volume">
+      <button type="button" data-navigation="volume-down" aria-label="Volume down" title="Volume down"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 9h4l5-4v14l-5-4H4V9Zm12 3h5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      <button type="button" data-navigation="volume-up" aria-label="Volume up" title="Volume up"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M3 9h4l5-4v14l-5-4H3V9Zm12 3h6m-3-3v6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    </div>
+    <div id="status" class="status" role="status" aria-live="polite">Loading devices</div>
+    <p id="agent-hint" class="agent-hint" role="status"></p>
+    <span id="quality-description" class="visually-hidden">Mirror scale applies to video and snapshots on Start or Restart.</span>
+    <span id="start-description" class="visually-hidden"></span>
+    <p id="quality-hint" class="agent-hint" role="status"></p>
+    <p id="message" class="message" role="status"></p>
+    <p id="avd-status" class="agent-hint" role="status" aria-live="polite"></p>
+  </main>
+  <script src="./main.js"></script>
+</body>
+</html>

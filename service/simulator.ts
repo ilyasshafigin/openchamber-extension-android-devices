@@ -1,0 +1,297 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { accessSync, constants, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { delimiter, isAbsolute, join } from "node:path";
+import { setTimeout as pause } from "node:timers/promises";
+import {
+  adbInventory, childEnvironment, confirmSimulator, isComposePreview, probeSimulator, simulatorAdb, simulatorTransport,
+  type ActiveTarget, type Controller, type OwnedTransport,
+} from "./controller";
+import { stageApk } from "./apk";
+
+type SimulatorState = {
+  status: "idle" | "starting" | "running" | "error" | "stopping";
+  serial: string | null;
+  message: string | null;
+};
+type Job = {
+  runID: string;
+  sessionID: string;
+  cancel: AbortController;
+  staging?: ReturnType<typeof stageApk>;
+  previous?: Awaited<ReturnType<typeof adbInventory>>;
+  child?: ChildProcess;
+  pinned?: OwnedTransport;
+  serial?: string;
+  cleanup?: Promise<void>;
+};
+
+function composePreview() {
+  for (const directory of [...(process.env.PATH ?? "").split(delimiter), join(homedir(), ".local", "bin")]) {
+    if (!isAbsolute(directory)) continue;
+    const executable = join(directory, "compose-preview");
+    try {
+      if (!statSync(executable).isFile()) continue;
+      accessSync(executable, constants.X_OK);
+      return executable;
+    } catch { /* Проверяем следующий каталог. */ }
+  }
+  throw new Error("Compose Preview CLI not found. Install compose-preview and add it to PATH.");
+}
+
+function readStartup(child: ChildProcess, signal: AbortSignal, onDevice: (serial: string) => void) {
+  return new Promise<{ serial: string; packageName: string }>((resolve, reject) => {
+    const stdout = child.stdout!;
+    let pending = "";
+    let serial: string | null = null;
+    let packageName: string | null = null;
+    const cancel = () => finish("Simulator launch was cancelled.");
+    const finish = (message?: string) => {
+      signal.removeEventListener("abort", cancel);
+      stdout.off("data", data);
+      stdout.resume();
+      if (!message && serial && packageName) resolve({ serial, packageName });
+      else reject(new Error(message ?? "Compose Preview did not report a valid simulator device and installation."));
+    };
+    const data = (chunk: Buffer) => {
+      pending += chunk.toString("utf8");
+      let end: number;
+      while ((end = pending.indexOf("\n")) !== -1) {
+        if (end > 64 * 1024) return finish("Compose Preview produced an oversized startup event.");
+        const line = pending.slice(0, end);
+        pending = pending.slice(end + 1);
+        let event: unknown;
+        try { event = JSON.parse(line); }
+        catch { continue; } // Пропускаем диагностический вывод.
+        if (!event || typeof event !== "object" || !("event" in event)) continue;
+        if (event.event === "device") {
+          if (!("serial" in event) || !("consolePort" in event) || !("adbPort" in event) ||
+              typeof event.consolePort !== "number" || !Number.isInteger(event.consolePort) ||
+              event.consolePort <= 0 || event.consolePort >= 65535 || event.adbPort !== event.consolePort + 1 ||
+              event.serial !== `emulator-${event.consolePort}` || (serial && event.serial !== serial)) {
+            return finish("Compose Preview did not report a valid simulator device.");
+          }
+          if (!serial) {
+            serial = event.serial;
+            try { onDevice(serial); }
+            catch (error) { return finish(error instanceof Error ? error.message : "Invalid simulator device."); }
+          }
+        } else if (event.event === "installFailed") {
+          return finish("Compose Preview could not install the APK.");
+        } else if (event.event === "installed") {
+          if (!("package" in event) || typeof event.package !== "string" || event.package.length > 255 ||
+              !/^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+(?![\s\S])/.test(event.package) ||
+              (packageName && packageName !== event.package)) {
+            return finish("Compose Preview did not report a valid installed package.");
+          }
+          packageName = event.package;
+        }
+      }
+      if (pending.length > 64 * 1024) return finish("Compose Preview produced an oversized startup event.");
+      if (serial && packageName) finish();
+    };
+    if (signal.aborted) return cancel();
+    signal.addEventListener("abort", cancel, { once: true });
+    stdout.on("data", data);
+  });
+}
+
+export class Simulator {
+  state: SimulatorState = { status: "idle", serial: null, message: null };
+  private job?: Job;
+
+  constructor(
+    private readonly controller: Controller,
+    private readonly emit: () => void,
+    private readonly onFirstFrame: (sessionID: string, active: ActiveTarget) => void,
+  ) {}
+
+  get runID() { return this.job?.runID ?? null; }
+
+  ownerFor(serial: string) {
+    return this.state.status === "running" && this.job?.serial === serial ? this.job.sessionID : undefined;
+  }
+
+  private update(status: SimulatorState["status"], serial: string | null, message: string | null = null) {
+    this.state = { status, serial, message };
+    this.emit();
+  }
+
+  blocksSelection(serial: string) {
+    const job = this.job;
+    if (!job?.previous) return false;
+    if (job.serial === serial) return this.state.status !== "running";
+    return !job.serial && !job.previous.some((record) => record.serial === serial);
+  }
+
+  launch(sessionID: string, directory: string, apkPath: string, allowed: () => boolean) {
+    const revision = this.controller.mirrorRevision();
+    if (this.job || revision === null) return { status: 409, message: "Stop mirroring or power off the owned simulator before launching." };
+    const job: Job = { runID: randomUUID(), sessionID, cancel: new AbortController() };
+    this.job = job;
+    this.update("starting", null, "Starting the simulator…");
+    void this.start(job, revision, directory, apkPath, allowed);
+    return { status: 202 };
+  }
+
+  private async start(job: Job, revision: number, cwd: string, apkPath: string, allowed: () => boolean) {
+    const signal = job.cancel.signal;
+    const timeout = setTimeout(() => {
+      void this.cleanup(job, "The simulator did not produce a first frame in time.");
+    }, 240_000);
+    const checkMirror = () => {
+      signal.throwIfAborted();
+      if (!allowed()) throw new Error("The chat directory or APK authorization changed during simulator startup.");
+      if (this.controller.mirrorRevision() !== revision) throw new Error("Mirroring changed during simulator startup.");
+    };
+    try {
+      const staged = await (job.staging = stageApk(cwd, apkPath, signal));
+      checkMirror();
+      const executable = composePreview();
+      let previous;
+      try { previous = await adbInventory(signal); }
+      catch { throw new Error("Could not list ADB devices before launch."); }
+      checkMirror();
+      job.previous = previous;
+      const child = spawn(executable, ["android-simulator", staged.path, "--headless", "--adb", "--control", "stdio", "--network", "offline"],
+        { cwd, env: childEnvironment(), stdio: ["pipe", "pipe", "ignore"], detached: true });
+      job.child = child;
+      child.stdin?.on("error", () => {});
+      const exited = () => { void this.cleanup(job, "Compose Preview exited before the simulator was stopped."); };
+      child.on("error", exited);
+      child.on("exit", exited);
+      child.stdout!.on("error", exited);
+      child.stdout!.on("end", exited);
+      child.stdout!.on("close", exited);
+      const { serial, packageName } = await readStartup(child, signal, (deviceSerial) => {
+        checkMirror();
+        if (previous.some((record) => record.serial === deviceSerial)) {
+          throw new Error("The reported simulator serial was already present in ADB.");
+        }
+        job.serial = deviceSerial;
+        this.update("starting", deviceSerial, "Waiting for Compose Preview to install the APK…");
+      });
+      checkMirror();
+      this.update("starting", serial, "Waiting for the simulator’s ADB transport…");
+      let transportID: string;
+      while (true) {
+        let inventory;
+        try { inventory = await adbInventory(signal); }
+        catch { throw new Error("Could not list ADB devices during launch."); }
+        checkMirror();
+        const matching = inventory.filter((record) => record.serial === serial);
+        const device = simulatorTransport(inventory, serial);
+        if (matching.some((record) => record.status === "device" && record.transportID) &&
+            (!device || !isComposePreview(device.fields) || previous.some((record) => record.transportID === device.transportID))) {
+          throw new Error("The reported ADB transport is not a fresh Compose Preview simulator.");
+        }
+        if (device?.transportID) {
+          transportID = device.transportID;
+          break;
+        }
+        await pause(250, undefined, { signal });
+      }
+      const pinned = { serial, transportID, signal };
+      job.pinned = pinned;
+      this.update("starting", serial, "Waiting for the first simulator frame…");
+      let started: Buffer;
+      try {
+        if (!await confirmSimulator(pinned, signal)) throw new Error();
+        checkMirror();
+        const output = await simulatorAdb(pinned, ["shell", "pm", "resolve-activity", "--brief", packageName], signal);
+        const lines = output.toString("utf8").trim().split(/\r?\n/);
+        const component = lines.length === 1 ? lines[0] :
+          lines.length === 2 && /^priority=-?\d+(?: |$)/.test(lines[0]) ? lines[1] : undefined;
+        const activity = component?.slice(packageName.length + 1);
+        if (!component?.startsWith(`${packageName}/`) || !activity || activity.length > 512 ||
+            !/^\.?[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*(?![\s\S])/.test(activity)) {
+          throw new Error("The APK has no valid launcher activity.");
+        }
+        if (!await confirmSimulator(pinned, signal)) throw new Error();
+        checkMirror();
+        const argument = component.includes("$") ? `'${component}'` : component;
+        started = await simulatorAdb(pinned, ["shell", "am", "start", "-n", argument], signal);
+      } catch (error) {
+        if (error instanceof Error && error.message === "The APK has no valid launcher activity.") throw error;
+        throw new Error("Could not start the APK launcher on the simulator.");
+      }
+      if (!/^Starting: Intent \{/m.test(started.toString()) || /^(?:Error|Exception)\b/m.test(started.toString())) {
+        throw new Error("Could not start the APK launcher on the simulator.");
+      }
+      while (true) {
+        checkMirror();
+        let frame;
+        try { frame = await probeSimulator(pinned, signal); }
+        catch {
+          if (!await confirmSimulator(pinned, signal).catch(() => false)) throw new Error("The simulator ADB transport changed during startup.");
+          await pause(250, undefined, { signal });
+          continue;
+        }
+        checkMirror();
+        if (!this.controller.attachOwned(pinned, revision, frame.display, frame.data,
+          (active) => this.onFirstFrame(job.sessionID, active))) {
+          throw new Error("Mirroring changed during simulator startup.");
+        }
+        this.update("running", serial);
+        break;
+      }
+    } catch (error) {
+      if (!signal.aborted) await this.cleanup(job, error instanceof Error ? error.message : "Could not start the simulator.");
+    } finally { clearTimeout(timeout); }
+  }
+
+  mirrorChanged() {
+    if (this.job && this.state.status === "starting") void this.cleanup(this.job, "Mirroring changed during simulator startup.");
+  }
+
+  async stop() {
+    if (this.job) await this.cleanup(this.job);
+    else this.update("idle", null);
+  }
+
+  async stopOwned(runID: string) {
+    const job = this.job;
+    if (!job || job.runID !== runID) return false;
+    await this.cleanup(job);
+    return true;
+  }
+
+  private cleanup(job: Job, error: string | null = null) {
+    if (job.cleanup) return job.cleanup;
+    if (this.job !== job) return Promise.resolve();
+    job.cleanup = Promise.resolve().then(async () => {
+      job.cancel.abort();
+      if (job.pinned) this.controller.detachOwned(job.pinned);
+      this.update("stopping", job.serial ?? null);
+      const closed = await stopProcess(job.child);
+      if (closed) {
+        const staged = await job.staging?.catch(() => undefined);
+        await staged?.dispose().catch(() => {});
+      }
+      if (closed) this.job = undefined;
+      else job.cleanup = undefined;
+      this.update(closed && !error ? "idle" : "error", closed ? null : job.serial ?? null,
+        closed ? error : "Could not confirm the simulator process stopped.");
+    });
+    return job.cleanup;
+  }
+}
+
+async function stopProcess(child?: ChildProcess) {
+  child?.stdin?.end(); // При --control stdio симулятор завершает работу по EOF.
+  const pid = child?.pid;
+  if (!pid) return true;
+  const signalGroup = (signal: NodeJS.Signals | 0) => {
+    try { process.kill(-pid, signal); return true; }
+    catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+  };
+  for (const signal of [0, "SIGTERM", "SIGKILL"] as const) {
+    if (!signalGroup(signal)) return true;
+    for (let i = 0; i < 8; i++) {
+      await pause(50);
+      if (!signalGroup(0)) return true;
+    }
+  }
+  return false;
+}
