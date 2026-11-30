@@ -5,6 +5,8 @@
 Расширение показывает экран Android-устройства рядом с чатом и запускает
 сохранённые эмуляторы Android Studio.
 
+<img src="assets/android-devices-mirroring.png" alt="Экран эмулятора Android в панели Android Devices" width="440">
+
 ## Установка и использование
 
 В OpenChamber откройте **Settings → Extensions**, вставьте ссылку и подтвердите

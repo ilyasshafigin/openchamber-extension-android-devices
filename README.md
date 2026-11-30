@@ -5,6 +5,8 @@ English · [Русский](README.ru.md)
 This extension displays a live Android device screen beside the chat and starts
 saved Android Studio emulators.
 
+<img src="assets/android-devices-mirroring.png" alt="An Android emulator mirrored in the Android Devices panel" width="440">
+
 ## Installation and use
 
 In OpenChamber, open **Settings → Extensions**, paste the URL below, and
