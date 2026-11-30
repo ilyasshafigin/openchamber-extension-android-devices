@@ -2,7 +2,7 @@ import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { adbInventory, childEnvironment, isComposePreview, simulatorTransport } from "./controller";
+import { adbInventory, childEnvironment, isStandaloneSimulator, simulatorTransport } from "./controller";
 
 type Owned = { name: string; runID: string; child: ChildProcess; status: "running" | "stopping" };
 type Device = { name: string; runID: string | null; status: "idle" | "running" | "stopping"; serial: string | null };
@@ -13,7 +13,7 @@ async function connectedAvds(names: Set<string>) {
     const records = await adbInventory();
     const candidates = records.filter((record) =>
       /^emulator-[0-9]+$/.test(record.serial) &&
-      simulatorTransport(records, record.serial) === record && !isComposePreview(record.fields));
+      simulatorTransport(records, record.serial) === record && !isStandaloneSimulator(record.fields));
     const found = await Promise.all(candidates.map(async ({ serial }) => {
       try {
         const output = await new Promise<string>((resolve, reject) => {

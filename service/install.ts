@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { adbInventory, childEnvironment, isComposePreview, simulatorTransport } from "./controller";
+import { adbInventory, childEnvironment, isStandaloneSimulator, simulatorTransport } from "./controller";
 
 export type InstallTarget = { avd: string; serial: string; transportID: string };
 
@@ -29,7 +29,7 @@ export async function resolveInstallTarget(avd: string, signal?: AbortSignal): P
       simulatorTransport(records, record.serial) === record &&
       record.fields.filter((field) => field.startsWith("transport_id:")).length === 1 &&
       records.filter((other) => other.fields.includes(`transport_id:${record.transportID}`)).length === 1 &&
-      !isComposePreview(record.fields) &&
+      !isStandaloneSimulator(record.fields) &&
       !record.fields.some((field) => field.startsWith("usb:") ||
         field === "model:Compose_Preview_Simulator" || field === "device:simulator"));
     const matches: InstallTarget[] = [];

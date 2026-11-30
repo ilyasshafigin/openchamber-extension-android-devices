@@ -110,6 +110,12 @@ if (args[0] === "devices") {
   } else if (fs.existsSync(process.env.TEST_SLOW_SCAN)) setTimeout(output, 1000);
   else output();
 } else if (args[0] === "-t" && args[1] === "7" && fs.existsSync(process.env.TEST_REPLACEMENT)) process.exit(1);
+else if (args[2] === "shell" && args[3] === "input" && args.length === 4) {
+  if (fs.existsSync(process.env.TEST_PROBE_FAIL)) { console.error("adb: device offline"); process.exit(1); }
+  console.error("Usage: input [<source>] <command> [<arg>...]\\n  tap <x> <y>\\n  swipe <x1> <y1> <x2> <y2>" +
+    (fs.existsSync(process.env.TEST_LEGACY_INPUT) ? "" : "\\n  motionevent <DOWN|UP|MOVE> <x> <y>"));
+  if (fs.existsSync(process.env.TEST_PROBE_NONZERO)) process.exit(1);
+}
 else if (args[2] === "shell" && args[3] === "input" && (args[4] === "text" || args[4] === "keyevent")) {
   if (fs.existsSync(process.env.TEST_INPUT_FAIL)) process.exit(1);
   const result = spawnSync("/bin/sh", ["-c", args.slice(3).join(" ")], { env: process.env });
@@ -255,6 +261,8 @@ setInterval(() => { if (fs.existsSync(process.env.TEST_VIDEO_EXIT)) process.exit
       TEST_FLAT_LAYOUT: join(dir, "flat-layout"),
       TEST_REPLACEMENT: join(dir, "replacement"), TEST_NO_TRANSPORT: join(dir, "no-transport"),
       TEST_INPUT_LOG: join(dir, "input-log"), TEST_INPUT_FAIL: join(dir, "input-fail"),
+      TEST_LEGACY_INPUT: join(dir, "legacy-input"), TEST_PROBE_FAIL: join(dir, "probe-fail"),
+      TEST_PROBE_NONZERO: join(dir, "probe-nonzero"),
       OPENCHAMBER_SERVICE_PORT: String(port), OPENCHAMBER_SERVICE_TOKEN: "test-token" },
     stdio: "ignore",
   });
@@ -411,6 +419,65 @@ describe("service with fake executables", () => {
     unlinkSync(join(dir, "no-transport"));
     await request("/surface/control", "POST", { controller: "none" });
     await request("/stop", "POST");
+  });
+  test("legacy pointer fallback probes once per mirror and buffers gestures", async () => {
+    writeFileSync(join(dir, "devices"), "one\ntwo\n");
+    writeFileSync(join(dir, "legacy-input"), "");
+    writeFileSync(join(dir, "probe-nonzero"), "");
+    try {
+      expect((await request("/select", "POST", { serial: "one" })).status).toBe(200);
+      const first = await frame();
+      const headers = { "x-surface-frame-seq": String(first), "x-surface-viewer": "legacy" };
+      const send = (events: unknown[]) => request("/surface/input", "POST", { events }, headers);
+      const probe = '["-s","one","shell","input"]';
+      const before = countCommands(probe);
+      const motionBefore = countCommands('"motionevent"');
+      const swipeBefore = countCommands('["-s","one","shell","input","swipe"');
+      expect((await send([pointer("down", 10, 10), pointer("move", 20, 20)])).status).toBe(200);
+      expect(countCommands(probe)).toBe(before + 1);
+      expect(countCommands('["-s","one","shell","input","swipe"')).toBe(swipeBefore);
+      expect((await send([pointer("up", 30, 30)])).status).toBe(200);
+      expect(commandLog()).toMatch(/\["-s","one","shell","input","swipe","72","64","216","192","\d+"\]/);
+      expect((await send([pointer("down", 50, 100), pointer("up", 50, 100)])).status).toBe(200);
+      expect(commandLog()).toContain('["-s","one","shell","input","tap","360","640"]');
+      const inputs = countCommands('["-s","one","shell","input",');
+      expect((await send([pointer("down", 10, 10), { ...pointer("move", 10, 10), buttons: 0 }])).status).toBe(200);
+      expect(countCommands('["-s","one","shell","input",')).toBe(inputs);
+      expect(countCommands(probe)).toBe(before + 1);
+      expect(countCommands('"motionevent"')).toBe(motionBefore);
+      expect((await request("/select", "POST", { serial: "two" })).status).toBe(200);
+      const second = await frame(first);
+      const secondHeaders = { ...headers, "x-surface-frame-seq": String(second) };
+      const secondProbe = '["-s","two","shell","input"]';
+      const secondBefore = countCommands(secondProbe);
+      expect((await request("/surface/input", "POST", { events: [pointer("down", 1, 1), pointer("up", 1, 1)] }, secondHeaders)).status).toBe(200);
+      expect(countCommands(secondProbe)).toBe(secondBefore + 1);
+    } finally {
+      await request("/stop", "POST");
+      unlinkSync(join(dir, "legacy-input"));
+      unlinkSync(join(dir, "probe-nonzero"));
+    }
+  });
+  test("pointer probe rejects transport errors without caching them", async () => {
+    writeFileSync(join(dir, "devices"), "one\ntwo\n");
+    writeFileSync(join(dir, "probe-fail"), "");
+    writeFileSync(join(dir, "legacy-input"), "");
+    try {
+      expect((await request("/select", "POST", { serial: "one" })).status).toBe(200);
+      const seq = await frame();
+      const headers = { "x-surface-frame-seq": String(seq), "x-surface-viewer": "viewer" };
+      const send = () => request("/surface/input", "POST", { events: [pointer("down", 10, 10)] }, headers);
+      const probe = '["-s","one","shell","input"]';
+      const before = countCommands(probe);
+      expect((await send()).status).toBe(500);
+      unlinkSync(join(dir, "probe-fail"));
+      expect((await send()).status).toBe(200);
+      expect(countCommands(probe)).toBe(before + 2);
+    } finally {
+      await request("/stop", "POST");
+      if (existsSync(join(dir, "probe-fail"))) unlinkSync(join(dir, "probe-fail"));
+      unlinkSync(join(dir, "legacy-input"));
+    }
   });
   test("auth, authorized targets, frames, gestures, switch and unplug", async () => {
     expect((await fetch(base + "/health")).status).toBe(401);

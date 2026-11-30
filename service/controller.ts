@@ -124,7 +124,7 @@ export async function awaitAvdDisplay(serial: string, blocked: () => boolean) {
       if (blocked()) return null;
       const device = simulatorTransport(records, serial);
       const nextTransportID = device?.transportID;
-      if (!device || !nextTransportID || isComposePreview(device.fields) || (transportID && nextTransportID !== transportID)) return null;
+      if (!device || !nextTransportID || isStandaloneSimulator(device.fields) || (transportID && nextTransportID !== transportID)) return null;
       transportID = nextTransportID;
       const stdout = await new Promise<string>((resolve, reject) => {
         execFile("adb", ["-t", nextTransportID, "shell", "wm", "size"],
@@ -145,7 +145,8 @@ function deviceRecords(stdout: string): DeviceRecord[] {
   return stdout.split(/\r?\n/).flatMap((line) => {
     const match = line.match(/^(\S+)\s+device(?:\s+(.*))?$/);
     if (!match) return [];
-    const model = match[2]?.match(/(?:^|\s)model:(\S+)/)?.[1]?.replace(/_/g, " ");
+    const model = isStandaloneSimulator(match[2]?.split(/\s+/) ?? []) ? "Android Simulator" :
+      match[2]?.match(/(?:^|\s)model:(\S+)/)?.[1]?.replace(/_/g, " ");
     const transportID = match[2]?.match(/(?:^|\s)transport_id:([1-9][0-9]{0,18})(?=\s|$)/)?.[1] ?? null;
     return [{ serial: match[1], label: model ? `${model} (${match[1]})` : match[1], transportID }];
   });
@@ -244,7 +245,9 @@ export class Controller {
   private cancellations = new Set<Promise<void>>();
   private pending: Point | null = null;
   private controllerViewer: string | null = null;
+  private controlRevision = 0;
   private wheelSupported: boolean | null = null;
+  private motionSupport: Promise<boolean> | null = null;
   private display = { width: 0, height: 0 };
   private waiters = new Set<() => void>();
   private startupTimer: ReturnType<typeof setTimeout> | null = null;
@@ -274,6 +277,26 @@ export class Controller {
     try { this.emit({ selectedSerial, status, message, quality, source }); } catch { /* host unavailable */ }
   }
 
+  private probeMotion(serial: string): Promise<boolean> {
+    return new Promise((resolve, reject) => {
+      const child = execFile("adb", ["-s", serial, "shell", "input"],
+        { timeout: 5000, maxBuffer: 1024 * 1024, env: childEnvironment() }, (error, stdout, stderr) => {
+          this.commands.delete(child);
+          const help = `${stdout}\n${stderr}`;
+          const recognized = /(?:^|\n)\s*Usage:\s*input(?:\s|$)/i.test(help) &&
+            /(?:^|\n)\s*tap\s+</m.test(help) && /(?:^|\n)\s*swipe\s+</m.test(help);
+          if ((error && (typeof error.code !== "number" || error.killed || error.signal)) ||
+              /(?:^|\n)\s*(?:adb(?:\.exe)?:|error:\s*(?:device|no devices|closed|protocol|transport))/i.test(help) ||
+              !recognized) {
+            reject(error ?? new Error("Unrecognized input help"));
+          } else {
+            resolve(/(?:^|\n)\s*motionevent\s+</m.test(help));
+          }
+        });
+      this.commands.add(child);
+    });
+  }
+
   private clear() {
     this.generation++;
     this.target = null;
@@ -281,6 +304,7 @@ export class Controller {
     this.onFirstFrame = undefined;
     this.onTargetLost(false);
     this.wheelSupported = null;
+    this.motionSupport = null;
     if (this.startupTimer) clearTimeout(this.startupTimer);
     this.startupTimer = null;
     if (this.snapshotTimer) clearTimeout(this.snapshotTimer);
@@ -780,9 +804,10 @@ export class Controller {
 
   clearInput() {
     const touch = this.pending;
+    const buffered = this.gesture !== null;
     this.pending = null;
     this.gesture = null;
-    if (this.ownedMirror) return;
+    if (this.ownedMirror || buffered) return;
     if (!touch) return;
     const cancel = new Promise<void>((resolve) => {
       execFile("adb", ["-s", touch.serial, "shell", "input", "motionevent", "CANCEL", String(touch.x), String(touch.y)],
@@ -799,6 +824,7 @@ export class Controller {
   control(controller: "none" | "agent" | "user", viewer?: string) {
     const owner = controller === "user" ? (viewer ?? "") : null;
     if (this.pending && this.pending.viewer !== owner) this.clearInput();
+    if (this.controllerViewer !== owner) this.controlRevision++;
     this.controllerViewer = owner;
   }
 
@@ -915,7 +941,23 @@ export class Controller {
         return 409;
       }
       const { x, y } = coordinates(event.x, event.y);
-      if (owned) {
+      let buffered = !!owned;
+      if (!owned && event.action === "down") {
+        const controlRevision = this.controlRevision;
+        const support = this.motionSupport ??= this.probeMotion(serial);
+        try {
+          buffered = !await support;
+        } catch {
+          if (this.motionSupport === support) this.motionSupport = null;
+          return generation === this.generation ? 500 : 409;
+        }
+        if (generation !== this.generation || this.state.status !== "live" ||
+            this.state.selectedSerial !== serial || (this.controllerViewer !== null && this.controllerViewer !== viewer) ||
+            this.controlRevision !== controlRevision || this.pending) return 409;
+      } else if (!owned) {
+        buffered = this.gesture !== null;
+      }
+      if (buffered) {
         if (event.action === "down") this.gesture = { x, y, started: Date.now() };
         this.pending = { serial, viewer, width: frame.width, height: frame.height, x, y };
         if (event.action !== "up") continue;
@@ -926,8 +968,8 @@ export class Controller {
         const args = Math.hypot(x - start.x, y - start.y) < 8 ? ["tap", String(x), String(y)] :
           ["swipe", String(start.x), String(start.y), String(x), String(y), duration];
         try {
-          if (!await this.verifyOwned(owned) || generation !== this.generation) return 409;
-          await this.run(["-t", owned.transportID, "shell", "input", ...args]);
+          if (owned && (!await this.verifyOwned(owned) || generation !== this.generation)) return 409;
+          await this.run([owned ? "-t" : "-s", owned?.transportID ?? serial, "shell", "input", ...args]);
         } catch { return generation === this.generation ? 500 : 409; }
         continue;
       }
@@ -954,10 +996,10 @@ export function simulatorAdb(pinned: MirrorTransport, args: string[], signal?: A
 
 export async function confirmSimulator(pinned: MirrorTransport, signal?: AbortSignal) {
   const device = simulatorTransport(await adbInventory(signal), pinned.serial);
-  return device?.transportID === pinned.transportID && isComposePreview(device.fields);
+  return device?.transportID === pinned.transportID && isStandaloneSimulator(device.fields);
 }
 
-export const isComposePreview = (fields: string[]) =>
+export const isStandaloneSimulator = (fields: string[]) =>
   fields.includes("model:Compose_Preview_Simulator") && fields.includes("device:simulator");
 
 export async function probeSimulator(pinned: MirrorTransport, signal?: AbortSignal) {

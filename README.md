@@ -29,23 +29,22 @@ on the machine running OpenChamber and make them available in the service’s
 - **[Android CLI](https://developer.android.com/tools/agents/android-cli)** —
   lets the agent read screen elements on phones and ordinary AVDs. Follow the
   platform-specific install steps at the link, then check `android layout --help`.
-- **[Compose Preview CLI](https://preview.coo.ee/start/install/)** 2.103.1 or
-  later — only for launching APKs in Compose Preview. It also needs Java 21+
-  and an installed Android SDK platform. To install just the CLI:
-
-  ```sh
-  curl -fsSL https://raw.githubusercontent.com/yschimke/skills/main/scripts/install.sh | bash -s -- --cli-only
-  ```
+- **[Android Simulator](https://github.com/yschimke/android-simulator#install)**
+  — only for launching APKs in the headless simulator. Install it separately;
+  the extension looks for `android-simulator` on `PATH` and in `~/.local/bin`.
+  The simulator needs an Android SDK platform, and its archive distribution
+  needs Java 21.
 
 To see the screen, open **Android Devices**, select a device, and click
 **Start mirroring**. Click **Stop mirroring** when you're done.
 
-Mirroring supports physical Android devices and emulators. Clicking the screen
-sends a touch. A swipe sends a press, movement, and release separately through
-`adb shell input motionevent`, so the phone receives movement before the mouse
-button is released. In PNG mode, visual response is limited by the snapshot
-rate. On Android 15 and later, you can scroll with a mouse wheel or trackpad if
-the app accepts mouse scrolling.
+Mirroring supports physical Android devices and emulators. On devices that
+list `motionevent` in `adb shell input` help, a swipe sends a press, movement,
+and release separately, so the device receives movement before the mouse
+button is released. On devices without that command, a click or swipe is sent
+as `input tap` or `input swipe` when you release the button. In PNG mode,
+visual response is limited by the snapshot rate. On Android 15 and later,
+you can scroll with a mouse wheel or trackpad if the app accepts mouse scrolling.
 
 The **Back**, **Home**, **Recents**, **Volume Down**, and **Volume Up** buttons
 control the device currently being mirrored. With manual control enabled and the
@@ -96,12 +95,11 @@ Closing the panel does not shut it down either; when the extension service
 stops, it requests shutdown of emulators it started. An existing installation
 of the extension may request new permission to run `emulator`.
 
-### Launching a ready APK with Compose Preview
+### Launching a ready APK with Android Simulator
 
-Install [Compose Preview CLI](https://preview.coo.ee/start/install/) version
-2.103.1 or later and prepare an APK. The extension does not build the app or
-download an APK. No Gradle project or build is required for launching; only a
-ready APK is needed. An example relative path is
+Install `android-simulator` and prepare an APK. The extension does not build the
+app or download an APK. No Gradle project or build is required for launching;
+only a ready APK is needed. An example relative path is
 `app/build/outputs/apk/debug/app-debug.apk`; this is an example, not a required
 path.
 
@@ -111,16 +109,17 @@ path.
    accepts `apkPath`, a relative path to one APK inside the current chat
    directory. It must point to an existing `.apk` file, and OpenCode checks
    launch permission separately.
-3. The extension installs the APK in a new headless Robolectric simulator
-   through Compose Preview CLI, opens the app's launcher Activity, and displays
-   its screen. After the first frame, the launching chat and its descendant
-   sessions get screen access.
+3. The extension runs `android-simulator` directly to install the APK in a new
+   headless Robolectric simulator, then opens the app's launcher Activity and
+   displays its screen. After the first frame, the launching chat and its
+   descendant sessions get screen access.
 
-Launch only trusted builds. Compose Preview executes APK code in a JVM on the
+Launch only trusted builds. Android Simulator executes APK code in a JVM on the
 computer running OpenChamber; `offline` is not an isolated sandbox. The
 simulator does not replace testing on an Android Emulator or physical device.
-**Stop mirroring** stops only the display. Use the separate Compose Preview
-simulator shutdown button to end the JVM.
+**Stop mirroring** stops only the display. Use the separate simulator shutdown
+button to end the JVM. An existing installation of the extension may request
+permission to run `android-simulator`.
 
 ### Installing an APK on a running Android Emulator
 
@@ -128,7 +127,7 @@ Open **Android Devices** in the current chat and ask the agent to install an APK
 on a specific, running ordinary AVD. The `android_devices_install` tool accepts
 a relative `apkPath` and the exact `avd` name. OpenCode checks install
 permission separately. Installation is limited to the AVD's primary user;
-physical devices and Compose Preview simulators are not targets for this tool.
+physical devices and `android-simulator` devices are not targets for this tool.
 The tool does not launch an Activity or change mirror access. If an app with the
 same package identifier is already installed on the AVD, this operation does
 not replace that app (`adb install -R`).
@@ -143,19 +142,18 @@ without an open chat leaves mirroring under manual control. To give another chat
 access, restart mirroring from that chat. Mirror access is inherited; permission
 to launch or install an APK is not.
 
-For a Compose Preview simulator, restarting the display does not transfer
-access: it remains with the launching chat and its descendants. Stopping the
-display or disconnecting the device revokes the active grant.
+For a simulator launched by the extension, restarting the display does not
+transfer access: it remains with the launching chat and its descendants.
+Stopping the display or disconnecting the device revokes the active grant.
 
 Tools are available to local OpenCode running on the same computer and as the
 same user as OpenChamber. The agent can read the screen hierarchy, request a
 screenshot, tap, swipe, and go back. A tap can use coordinates, or the agent can
 find an element by exact text or full `resource-id`. If there are no matches,
 multiple matches, or the element cannot be tapped, the tool does not tap
-anything. For Compose Preview simulators, the element list is read with
-`adb shell uiautomator dump` over the pinned ADB transport. Other devices
-require the `android` command from Android CLI on the computer running
-OpenChamber.
+anything. For a simulator launched by the extension, the element list is read
+with `adb shell uiautomator dump` over the pinned ADB transport. Other devices
+require the `android` command from Android CLI on the computer running OpenChamber.
 
 While you control the screen, the agent can read it but cannot send input. To
 allow input again, release control with **Hand back to agent**. A command
@@ -185,7 +183,7 @@ bun test ./service/apk.test.ts ./service/avds.test.ts ./service/install.test.ts
 ANDROID_DEVICES_TEST_BUNDLE=1 bun test ./service/service.test.ts ./plugin/integration.test.js
 ```
 
-Tests use stub `adb`, `ffmpeg`, `android`, `emulator`, and `compose-preview`
+Tests use stub `adb`, `ffmpeg`, `android`, `emulator`, and `android-simulator`
 commands; no device needs to be connected. When publishing, keep `package.json`
 at the repository root and both `main.js` bundles alongside the source:
 OpenChamber does not build them at install time.

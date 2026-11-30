@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import {
-  adbInventory, childEnvironment, confirmSimulator, isComposePreview, probeSimulator, simulatorAdb, simulatorTransport,
+  adbInventory, childEnvironment, confirmSimulator, isStandaloneSimulator, probeSimulator, simulatorAdb, simulatorTransport,
   type ActiveTarget, type Controller, type OwnedTransport,
 } from "./controller";
 import { stageApk } from "./apk";
@@ -27,17 +27,17 @@ type Job = {
   cleanup?: Promise<void>;
 };
 
-function composePreview() {
+function androidSimulator() {
   for (const directory of [...(process.env.PATH ?? "").split(delimiter), join(homedir(), ".local", "bin")]) {
     if (!isAbsolute(directory)) continue;
-    const executable = join(directory, "compose-preview");
+    const executable = join(directory, "android-simulator");
     try {
       if (!statSync(executable).isFile()) continue;
       accessSync(executable, constants.X_OK);
       return executable;
     } catch { /* Проверяем следующий каталог. */ }
   }
-  throw new Error("Compose Preview CLI not found. Install compose-preview and add it to PATH.");
+  throw new Error("android-simulator CLI not found. Install android-simulator and add it to PATH.");
 }
 
 function readStartup(child: ChildProcess, signal: AbortSignal, onDevice: (serial: string) => void) {
@@ -52,13 +52,13 @@ function readStartup(child: ChildProcess, signal: AbortSignal, onDevice: (serial
       stdout.off("data", data);
       stdout.resume();
       if (!message && serial && packageName) resolve({ serial, packageName });
-      else reject(new Error(message ?? "Compose Preview did not report a valid simulator device and installation."));
+      else reject(new Error(message ?? "Android Simulator did not report a valid simulator device and installation."));
     };
     const data = (chunk: Buffer) => {
       pending += chunk.toString("utf8");
       let end: number;
       while ((end = pending.indexOf("\n")) !== -1) {
-        if (end > 64 * 1024) return finish("Compose Preview produced an oversized startup event.");
+        if (end > 64 * 1024) return finish("Android Simulator produced an oversized startup event.");
         const line = pending.slice(0, end);
         pending = pending.slice(end + 1);
         let event: unknown;
@@ -70,7 +70,7 @@ function readStartup(child: ChildProcess, signal: AbortSignal, onDevice: (serial
               typeof event.consolePort !== "number" || !Number.isInteger(event.consolePort) ||
               event.consolePort <= 0 || event.consolePort >= 65535 || event.adbPort !== event.consolePort + 1 ||
               event.serial !== `emulator-${event.consolePort}` || (serial && event.serial !== serial)) {
-            return finish("Compose Preview did not report a valid simulator device.");
+            return finish("Android Simulator did not report a valid simulator device.");
           }
           if (!serial) {
             serial = event.serial;
@@ -78,17 +78,17 @@ function readStartup(child: ChildProcess, signal: AbortSignal, onDevice: (serial
             catch (error) { return finish(error instanceof Error ? error.message : "Invalid simulator device."); }
           }
         } else if (event.event === "installFailed") {
-          return finish("Compose Preview could not install the APK.");
+          return finish("Android Simulator could not install the APK.");
         } else if (event.event === "installed") {
           if (!("package" in event) || typeof event.package !== "string" || event.package.length > 255 ||
               !/^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+(?![\s\S])/.test(event.package) ||
               (packageName && packageName !== event.package)) {
-            return finish("Compose Preview did not report a valid installed package.");
+            return finish("Android Simulator did not report a valid installed package.");
           }
           packageName = event.package;
         }
       }
-      if (pending.length > 64 * 1024) return finish("Compose Preview produced an oversized startup event.");
+      if (pending.length > 64 * 1024) return finish("Android Simulator produced an oversized startup event.");
       if (serial && packageName) finish();
     };
     if (signal.aborted) return cancel();
@@ -148,17 +148,17 @@ export class Simulator {
     try {
       const staged = await (job.staging = stageApk(cwd, apkPath, signal));
       checkMirror();
-      const executable = composePreview();
+      const executable = androidSimulator();
       let previous;
       try { previous = await adbInventory(signal); }
       catch { throw new Error("Could not list ADB devices before launch."); }
       checkMirror();
       job.previous = previous;
-      const child = spawn(executable, ["android-simulator", staged.path, "--headless", "--adb", "--control", "stdio", "--network", "offline"],
+      const child = spawn(executable, [staged.path, "--headless", "--adb", "--control", "stdio", "--network", "offline"],
         { cwd, env: childEnvironment(), stdio: ["pipe", "pipe", "ignore"], detached: true });
       job.child = child;
       child.stdin?.on("error", () => {});
-      const exited = () => { void this.cleanup(job, "Compose Preview exited before the simulator was stopped."); };
+      const exited = () => { void this.cleanup(job, "Android Simulator exited before the simulator was stopped."); };
       child.on("error", exited);
       child.on("exit", exited);
       child.stdout!.on("error", exited);
@@ -170,7 +170,7 @@ export class Simulator {
           throw new Error("The reported simulator serial was already present in ADB.");
         }
         job.serial = deviceSerial;
-        this.update("starting", deviceSerial, "Waiting for Compose Preview to install the APK…");
+        this.update("starting", deviceSerial, "Waiting for Android Simulator to install the APK…");
       });
       checkMirror();
       this.update("starting", serial, "Waiting for the simulator’s ADB transport…");
@@ -183,8 +183,8 @@ export class Simulator {
         const matching = inventory.filter((record) => record.serial === serial);
         const device = simulatorTransport(inventory, serial);
         if (matching.some((record) => record.status === "device" && record.transportID) &&
-            (!device || !isComposePreview(device.fields) || previous.some((record) => record.transportID === device.transportID))) {
-          throw new Error("The reported ADB transport is not a fresh Compose Preview simulator.");
+            (!device || !isStandaloneSimulator(device.fields) || previous.some((record) => record.transportID === device.transportID))) {
+          throw new Error("The reported ADB transport is not a fresh standalone simulator.");
         }
         if (device?.transportID) {
           transportID = device.transportID;

@@ -151,12 +151,12 @@ else if (args.includes("screencap")) {
 }
 else if (args.includes("screenrecord")) process.exit(1);
 `, { mode: 0o755 });
-  writeFileSync(fixture("compose-preview"), `#!${process.execPath}
+  writeFileSync(fixture("android-simulator"), `#!${process.execPath}
 const fs = require("node:fs");
 const log = process.env.TEST_LOG;
 const has = name => fs.existsSync(log + "." + name);
 fs.writeFileSync(log + ".started", JSON.stringify({
-  pid: process.pid, argv: process.argv.slice(2), cwd: process.cwd(), bytes: fs.readFileSync(process.argv[3], "utf8"),
+  pid: process.pid, argv: process.argv.slice(2), cwd: process.cwd(), bytes: fs.readFileSync(process.argv[2], "utf8"),
   leaked: Object.keys(process.env).filter(key => /^(OPENCHAMBER|OPENCODE)_/.test(key)),
 }));
 const stop = () => {
@@ -411,10 +411,10 @@ test("launch binding, mirror access, cadence and process cleanup", async () => {
   expect(result.result.content).toContain("launch accepted");
   expect(result.screenDenied).toBe(true);
   const started = await until(() => existsSync(marker("started")) && JSON.parse(readFileSync(marker("started"), "utf8")));
-  const stagedApk = started.argv[1];
+  const stagedApk = started.argv[0];
   expect(stagedApk).not.toBe(apk);
   expect(started).toMatchObject({
-    cwd: dir, argv: ["android-simulator", stagedApk, "--headless", "--adb", "--control", "stdio", "--network", "offline"],
+    cwd: dir, argv: [stagedApk, "--headless", "--adb", "--control", "stdio", "--network", "offline"],
     bytes: "fake fixture", leaked: [],
   });
   await until(async () => (await simulator()).serial === "emulator-5554");
@@ -430,6 +430,10 @@ test("launch binding, mirror access, cadence and process cleanup", async () => {
   rmSync(marker("hold-install"));
   await until(async () => (await simulator()).status === "running");
   expect(await simulator()).toEqual({ runID: pending.runID, status: "running", serial: "emulator-5554", message: null });
+  expect((await (await request("/state")).json()).devices).toEqual([
+    { serial: "one", label: "Test Phone (one)" },
+    { serial: "emulator-5554", label: "Android Simulator (emulator-5554)" },
+  ]);
   expect(existsSync(stagedApk)).toBe(true);
   expect(log()).toContain('["-t","41","shell","pm","resolve-activity","--brief","com.example.demo"]');
   expect(log()).toContain('["-t","41","shell","am","start","-n","com.example.demo/.Launcher"]');
@@ -628,7 +632,7 @@ test("rejects reused offline identities and cleans up on mirror takeover and ser
   rmSync(marker("started"), { force: true });
   await start();
   await until(async () => (await simulator()).serial === "emulator-5554");
-  const reboundApk = JSON.parse(readFileSync(marker("started"), "utf8")).argv[1];
+  const reboundApk = JSON.parse(readFileSync(marker("started"), "utf8")).argv[0];
   expect(existsSync(reboundApk)).toBe(true);
   expect((await bind(home)).status).toBe(200);
   rmSync(marker("hold-install"));
@@ -677,6 +681,6 @@ test("rejects reused offline identities and cleans up on mirror takeover and ser
     }
     expect(stopped()).toBe(++exits);
     expect(() => process.kill(started.pid, 0)).toThrow();
-    expect(existsSync(started.argv[1])).toBe(false);
+    expect(existsSync(started.argv[0])).toBe(false);
   }
 }, 20_000);

@@ -401,7 +401,7 @@ async function awaitAvdDisplay(serial, blocked) {
         return null;
       const device = simulatorTransport(records, serial);
       const nextTransportID = device?.transportID;
-      if (!device || !nextTransportID || isComposePreview(device.fields) || transportID && nextTransportID !== transportID)
+      if (!device || !nextTransportID || isStandaloneSimulator(device.fields) || transportID && nextTransportID !== transportID)
         return null;
       transportID = nextTransportID;
       const stdout = await new Promise((resolve, reject) => {
@@ -425,7 +425,7 @@ function deviceRecords(stdout) {
     const match = line.match(/^(\S+)\s+device(?:\s+(.*))?$/);
     if (!match)
       return [];
-    const model = match[2]?.match(/(?:^|\s)model:(\S+)/)?.[1]?.replace(/_/g, " ");
+    const model = isStandaloneSimulator(match[2]?.split(/\s+/) ?? []) ? "Android Simulator" : match[2]?.match(/(?:^|\s)model:(\S+)/)?.[1]?.replace(/_/g, " ");
     const transportID = match[2]?.match(/(?:^|\s)transport_id:([1-9][0-9]{0,18})(?=\s|$)/)?.[1] ?? null;
     return [{ serial: match[1], label: model ? `${model} (${match[1]})` : match[1], transportID }];
   });
@@ -531,7 +531,9 @@ class Controller {
   cancellations = new Set;
   pending = null;
   controllerViewer = null;
+  controlRevision = 0;
   wheelSupported = null;
+  motionSupport = null;
   display = { width: 0, height: 0 };
   waiters = new Set;
   startupTimer = null;
@@ -561,6 +563,22 @@ class Controller {
       this.emit({ selectedSerial, status, message, quality, source });
     } catch {}
   }
+  probeMotion(serial) {
+    return new Promise((resolve, reject) => {
+      const child = execFile("adb", ["-s", serial, "shell", "input"], { timeout: 5000, maxBuffer: 1024 * 1024, env: childEnvironment() }, (error, stdout, stderr) => {
+        this.commands.delete(child);
+        const help = `${stdout}
+${stderr}`;
+        const recognized = /(?:^|\n)\s*Usage:\s*input(?:\s|$)/i.test(help) && /(?:^|\n)\s*tap\s+</m.test(help) && /(?:^|\n)\s*swipe\s+</m.test(help);
+        if (error && (typeof error.code !== "number" || error.killed || error.signal) || /(?:^|\n)\s*(?:adb(?:\.exe)?:|error:\s*(?:device|no devices|closed|protocol|transport))/i.test(help) || !recognized) {
+          reject(error ?? new Error("Unrecognized input help"));
+        } else {
+          resolve(/(?:^|\n)\s*motionevent\s+</m.test(help));
+        }
+      });
+      this.commands.add(child);
+    });
+  }
   clear() {
     this.generation++;
     this.target = null;
@@ -568,6 +586,7 @@ class Controller {
     this.onFirstFrame = undefined;
     this.onTargetLost(false);
     this.wheelSupported = null;
+    this.motionSupport = null;
     if (this.startupTimer)
       clearTimeout(this.startupTimer);
     this.startupTimer = null;
@@ -1162,9 +1181,10 @@ class Controller {
   }
   clearInput() {
     const touch = this.pending;
+    const buffered = this.gesture !== null;
     this.pending = null;
     this.gesture = null;
-    if (this.ownedMirror)
+    if (this.ownedMirror || buffered)
       return;
     if (!touch)
       return;
@@ -1181,6 +1201,8 @@ class Controller {
     const owner = controller === "user" ? viewer ?? "" : null;
     if (this.pending && this.pending.viewer !== owner)
       this.clearInput();
+    if (this.controllerViewer !== owner)
+      this.controlRevision++;
     this.controllerViewer = owner;
   }
   async navigation(action, serial, viewer) {
@@ -1318,7 +1340,23 @@ class Controller {
         return 409;
       }
       const { x, y } = coordinates(event.x, event.y);
-      if (owned) {
+      let buffered = !!owned;
+      if (!owned && event.action === "down") {
+        const controlRevision = this.controlRevision;
+        const support = this.motionSupport ??= this.probeMotion(serial);
+        try {
+          buffered = !await support;
+        } catch {
+          if (this.motionSupport === support)
+            this.motionSupport = null;
+          return generation === this.generation ? 500 : 409;
+        }
+        if (generation !== this.generation || this.state.status !== "live" || this.state.selectedSerial !== serial || this.controllerViewer !== null && this.controllerViewer !== viewer || this.controlRevision !== controlRevision || this.pending)
+          return 409;
+      } else if (!owned) {
+        buffered = this.gesture !== null;
+      }
+      if (buffered) {
         if (event.action === "down")
           this.gesture = { x, y, started: Date.now() };
         this.pending = { serial, viewer, width: frame.width, height: frame.height, x, y };
@@ -1331,9 +1369,9 @@ class Controller {
         const duration = String(Math.min(500, Math.max(50, Date.now() - start.started)));
         const args = Math.hypot(x - start.x, y - start.y) < 8 ? ["tap", String(x), String(y)] : ["swipe", String(start.x), String(start.y), String(x), String(y), duration];
         try {
-          if (!await this.verifyOwned(owned) || generation !== this.generation)
+          if (owned && (!await this.verifyOwned(owned) || generation !== this.generation))
             return 409;
-          await this.run(["-t", owned.transportID, "shell", "input", ...args]);
+          await this.run([owned ? "-t" : "-s", owned?.transportID ?? serial, "shell", "input", ...args]);
         } catch {
           return generation === this.generation ? 500 : 409;
         }
@@ -1364,9 +1402,9 @@ function simulatorAdb(pinned, args, signal) {
 }
 async function confirmSimulator(pinned, signal) {
   const device = simulatorTransport(await adbInventory(signal), pinned.serial);
-  return device?.transportID === pinned.transportID && isComposePreview(device.fields);
+  return device?.transportID === pinned.transportID && isStandaloneSimulator(device.fields);
 }
-var isComposePreview = (fields) => fields.includes("model:Compose_Preview_Simulator") && fields.includes("device:simulator");
+var isStandaloneSimulator = (fields) => fields.includes("model:Compose_Preview_Simulator") && fields.includes("device:simulator");
 async function probeSimulator(pinned, signal) {
   if (!await confirmSimulator(pinned, signal))
     throw new Error("The simulator ADB transport changed.");
@@ -1564,11 +1602,11 @@ async function stageApk(root, relativeApk, signal) {
 }
 
 // service/simulator.ts
-function composePreview() {
+function androidSimulator() {
   for (const directory of [...(process.env.PATH ?? "").split(delimiter), join2(homedir2(), ".local", "bin")]) {
     if (!isAbsolute(directory))
       continue;
-    const executable = join2(directory, "compose-preview");
+    const executable = join2(directory, "android-simulator");
     try {
       if (!statSync(executable).isFile())
         continue;
@@ -1576,7 +1614,7 @@ function composePreview() {
       return executable;
     } catch {}
   }
-  throw new Error("Compose Preview CLI not found. Install compose-preview and add it to PATH.");
+  throw new Error("android-simulator CLI not found. Install android-simulator and add it to PATH.");
 }
 function readStartup(child, signal, onDevice) {
   return new Promise((resolve, reject) => {
@@ -1592,7 +1630,7 @@ function readStartup(child, signal, onDevice) {
       if (!message && serial && packageName)
         resolve({ serial, packageName });
       else
-        reject(new Error(message ?? "Compose Preview did not report a valid simulator device and installation."));
+        reject(new Error(message ?? "Android Simulator did not report a valid simulator device and installation."));
     };
     const data = (chunk) => {
       pending += chunk.toString("utf8");
@@ -1600,7 +1638,7 @@ function readStartup(child, signal, onDevice) {
       while ((end = pending.indexOf(`
 `)) !== -1) {
         if (end > 64 * 1024)
-          return finish("Compose Preview produced an oversized startup event.");
+          return finish("Android Simulator produced an oversized startup event.");
         const line = pending.slice(0, end);
         pending = pending.slice(end + 1);
         let event;
@@ -1613,7 +1651,7 @@ function readStartup(child, signal, onDevice) {
           continue;
         if (event.event === "device") {
           if (!("serial" in event) || !("consolePort" in event) || !("adbPort" in event) || typeof event.consolePort !== "number" || !Number.isInteger(event.consolePort) || event.consolePort <= 0 || event.consolePort >= 65535 || event.adbPort !== event.consolePort + 1 || event.serial !== `emulator-${event.consolePort}` || serial && event.serial !== serial) {
-            return finish("Compose Preview did not report a valid simulator device.");
+            return finish("Android Simulator did not report a valid simulator device.");
           }
           if (!serial) {
             serial = event.serial;
@@ -1624,16 +1662,16 @@ function readStartup(child, signal, onDevice) {
             }
           }
         } else if (event.event === "installFailed") {
-          return finish("Compose Preview could not install the APK.");
+          return finish("Android Simulator could not install the APK.");
         } else if (event.event === "installed") {
           if (!("package" in event) || typeof event.package !== "string" || event.package.length > 255 || !/^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+(?![\s\S])/.test(event.package) || packageName && packageName !== event.package) {
-            return finish("Compose Preview did not report a valid installed package.");
+            return finish("Android Simulator did not report a valid installed package.");
           }
           packageName = event.package;
         }
       }
       if (pending.length > 64 * 1024)
-        return finish("Compose Preview produced an oversized startup event.");
+        return finish("Android Simulator produced an oversized startup event.");
       if (serial && packageName)
         finish();
     };
@@ -1698,7 +1736,7 @@ class Simulator {
     try {
       const staged = await (job.staging = stageApk(cwd, apkPath, signal));
       checkMirror();
-      const executable = composePreview();
+      const executable = androidSimulator();
       let previous;
       try {
         previous = await adbInventory(signal);
@@ -1707,11 +1745,11 @@ class Simulator {
       }
       checkMirror();
       job.previous = previous;
-      const child = spawn2(executable, ["android-simulator", staged.path, "--headless", "--adb", "--control", "stdio", "--network", "offline"], { cwd, env: childEnvironment(), stdio: ["pipe", "pipe", "ignore"], detached: true });
+      const child = spawn2(executable, [staged.path, "--headless", "--adb", "--control", "stdio", "--network", "offline"], { cwd, env: childEnvironment(), stdio: ["pipe", "pipe", "ignore"], detached: true });
       job.child = child;
       child.stdin?.on("error", () => {});
       const exited = () => {
-        this.cleanup(job, "Compose Preview exited before the simulator was stopped.");
+        this.cleanup(job, "Android Simulator exited before the simulator was stopped.");
       };
       child.on("error", exited);
       child.on("exit", exited);
@@ -1724,7 +1762,7 @@ class Simulator {
           throw new Error("The reported simulator serial was already present in ADB.");
         }
         job.serial = deviceSerial;
-        this.update("starting", deviceSerial, "Waiting for Compose Preview to install the APK…");
+        this.update("starting", deviceSerial, "Waiting for Android Simulator to install the APK…");
       });
       checkMirror();
       this.update("starting", serial, "Waiting for the simulator’s ADB transport…");
@@ -1739,8 +1777,8 @@ class Simulator {
         checkMirror();
         const matching = inventory.filter((record) => record.serial === serial);
         const device = simulatorTransport(inventory, serial);
-        if (matching.some((record) => record.status === "device" && record.transportID) && (!device || !isComposePreview(device.fields) || previous.some((record) => record.transportID === device.transportID))) {
-          throw new Error("The reported ADB transport is not a fresh Compose Preview simulator.");
+        if (matching.some((record) => record.status === "device" && record.transportID) && (!device || !isStandaloneSimulator(device.fields) || previous.some((record) => record.transportID === device.transportID))) {
+          throw new Error("The reported ADB transport is not a fresh standalone simulator.");
         }
         if (device?.transportID) {
           transportID = device.transportID;
@@ -1878,7 +1916,7 @@ async function connectedAvds(names) {
   const result = new Map;
   try {
     const records = await adbInventory();
-    const candidates = records.filter((record) => /^emulator-[0-9]+$/.test(record.serial) && simulatorTransport(records, record.serial) === record && !isComposePreview(record.fields));
+    const candidates = records.filter((record) => /^emulator-[0-9]+$/.test(record.serial) && simulatorTransport(records, record.serial) === record && !isStandaloneSimulator(record.fields));
     const found = await Promise.all(candidates.map(async ({ serial }) => {
       try {
         const output = await new Promise((resolve, reject) => {
@@ -2050,7 +2088,7 @@ async function resolveInstallTarget(avd, signal) {
     throw new Error("Invalid virtual device name.");
   try {
     const records = await adbInventory(signal);
-    const candidates = records.filter((record) => /^emulator-[0-9]+$/.test(record.serial) && simulatorTransport(records, record.serial) === record && record.fields.filter((field) => field.startsWith("transport_id:")).length === 1 && records.filter((other) => other.fields.includes(`transport_id:${record.transportID}`)).length === 1 && !isComposePreview(record.fields) && !record.fields.some((field) => field.startsWith("usb:") || field === "model:Compose_Preview_Simulator" || field === "device:simulator"));
+    const candidates = records.filter((record) => /^emulator-[0-9]+$/.test(record.serial) && simulatorTransport(records, record.serial) === record && record.fields.filter((field) => field.startsWith("transport_id:")).length === 1 && records.filter((other) => other.fields.includes(`transport_id:${record.transportID}`)).length === 1 && !isStandaloneSimulator(record.fields) && !record.fields.some((field) => field.startsWith("usb:") || field === "model:Compose_Preview_Simulator" || field === "device:simulator"));
     const matches = [];
     for (const candidate of candidates) {
       const name = singleLine(await adb(["-t", candidate.transportID, "shell", "getprop", "ro.boot.qemu.avd_name"], signal));
@@ -2503,7 +2541,7 @@ async function route(req, res) {
         } catch {
           return unavailable();
         }
-        if (blocked() || !current || current.transportID !== transportID || isComposePreview(current.fields))
+        if (blocked() || !current || current.transportID !== transportID || isStandaloneSimulator(current.fields))
           return unavailable();
         const status = await controller.select(device.serial, quality, undefined, blocked);
         if (aborted(req, res))

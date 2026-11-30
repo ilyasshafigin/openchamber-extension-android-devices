@@ -276,8 +276,8 @@ const definitions = [
   ["tap_element", "Tap a visible clickable element by exact text or resource-id match; ambiguous matches are rejected. Reuse the target from the latest successful layout or screenshot. No free commands.", { target, by: { type: "string", minLength: 1, maxLength: 11, enum: ["text", "resource-id"] }, value: { type: "string", minLength: 1, maxLength: 1024, pattern: "\\S" } }],
   ["swipe", "Swipe normalized coordinates using the target and geometry from the latest observation.", { ...observation, x1: coordinate, y1: coordinate, x2: coordinate, y2: coordinate, durationMs: { type: "integer", minimum: 50, maximum: 500 } }],
   ["back", "Press Back on the target from the latest observation.", { target }],
-  ["launch", "Launch a ready APK from this checkout in the headless, offline Compose Preview simulator and open its launcher. Open the Android Devices panel in this chat first. OpenCode checks launch permission for this chat; this chat and its descendants get screen access once the simulator is ready.", { apkPath }],
-  ["install", "Install a ready APK from this checkout on the explicitly named, already running Android Virtual Device. Does not install on physical devices or Compose Preview. Open the Android Devices panel in this chat first. OpenCode checks install permission for this chat.", { apkPath, avd: avdName }],
+  ["launch", "Launch a ready APK from this checkout in the headless, offline Android Simulator and open its launcher. Open the Android Devices panel in this chat first. OpenCode checks launch permission for this chat; this chat and its descendants get screen access once the simulator is ready.", { apkPath }],
+  ["install", "Install a ready APK from this checkout on the explicitly named, already running Android Virtual Device. Does not install on physical devices or the standalone simulator. Open the Android Devices panel in this chat first. OpenCode checks install permission for this chat.", { apkPath, avd: avdName }],
 ];
 
 export default {

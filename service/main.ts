@@ -5,7 +5,7 @@ import {
   createServiceHost, readSurfaceControlNotice, readSurfaceInputBatch,
   SURFACE_FRAME_WAIT_MS,
 } from "@openchamber/sdk";
-import { adbInventory, awaitAvdDisplay, Controller, isComposePreview, sameGeometry, simulatorTransport, type AgentWrite } from "./controller";
+import { adbInventory, awaitAvdDisplay, Controller, isStandaloneSimulator, sameGeometry, simulatorTransport, type AgentWrite } from "./controller";
 import { Grants, validSession } from "./grants";
 import { Simulator } from "./simulator";
 import { Avds } from "./avds";
@@ -363,7 +363,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
         let current;
         try { current = simulatorTransport(await adbInventory(AbortSignal.timeout(600)), device.serial); }
         catch { return unavailable(); }
-        if (blocked() || !current || current.transportID !== transportID || isComposePreview(current.fields)) return unavailable();
+        if (blocked() || !current || current.transportID !== transportID || isStandaloneSimulator(current.fields)) return unavailable();
         const status = await controller.select(device.serial, quality, undefined, blocked);
         if (aborted(req, res)) return;
         return status === 200 ? send(res, 200, controller.state) :

@@ -1,6 +1,6 @@
 {
   "name": "android-devices",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -28,7 +28,7 @@
         "runtime": "host",
         "surface": true,
         "keepRunning": true,
-        "permissions": { "exec": ["adb", "ffmpeg", "android", "compose-preview", "emulator"] }
+        "permissions": { "exec": ["adb", "ffmpeg", "android", "android-simulator", "emulator"] }
       }
     }
   },
