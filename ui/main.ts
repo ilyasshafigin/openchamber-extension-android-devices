@@ -2,20 +2,17 @@ import { connectHost } from '@openchamber/sdk';
 import { applyHostReady } from '@openchamber/sdk/ui';
 
 type Status = 'idle' | 'starting' | 'live' | 'error';
-type Quality = 1 | 2 | 3;
 type Source = 'video' | 'snapshots' | null;
-type Device = { serial: string; label: string };
-type State = { devices: Device[]; selectedSerial: string | null; status: Status; message: string | null; quality: Quality; source: Source };
-type Transition = Pick<State, 'selectedSerial' | 'status' | 'message' | 'quality' | 'source'>;
+type Device = { serial: string; label: string; transportID: string | null };
+type State = { devices: Device[]; selectedSerial: string | null; status: Status; message: string | null; source: Source; gestureMode: 'buffered' | 'live'; rotation?: boolean; screenPower?: boolean; frozen?: boolean; recording?: boolean; recordingMode?: 'waiting' | 'stream' | 'frames'; recordingStartID?: string };
+type Transition = Pick<State, 'selectedSerial' | 'status' | 'message' | 'source' | 'gestureMode' | 'rotation' | 'screenPower' | 'frozen' | 'recording' | 'recordingMode' | 'recordingStartID'>;
 type AgentAccess = { enabled: boolean; target: string | null; serial: string | null; message?: string };
 type SimulatorState = { status: 'idle' | 'starting' | 'running' | 'error' | 'stopping'; serial: string | null; runID: string | null; message: string | null };
-type Avd = { name: string; runID: string | null; status: 'idle' | 'running' | 'stopping'; serial: string | null };
+type Avd = { name: string; runID: string | null; status: 'idle' | 'running' | 'stopping'; serial: string | null; transportID: string | null; externalStopTransportID?: string };
 
 const host = connectHost();
 const dock = document.querySelector<HTMLElement>('.dock')!;
 const select = document.querySelector<HTMLSelectElement>('#device')!;
-const qualitySelect = document.querySelector<HTMLSelectElement>('#quality')!;
-const qualityHint = document.querySelector<HTMLElement>('#quality-hint')!;
 const start = document.querySelector<HTMLButtonElement>('#start')!;
 const startDescription = document.querySelector<HTMLElement>('#start-description')!;
 const refresh = document.querySelector<HTMLButtonElement>('#refresh')!;
@@ -24,20 +21,29 @@ const mirrorControls = document.querySelector<HTMLElement>('#mirror-controls')!;
 const simulatorControls = document.querySelector<HTMLElement>('#simulator-controls')!;
 const simulatorStop = document.querySelector<HTMLButtonElement>('#simulator-stop')!;
 const navigation = document.querySelectorAll<HTMLButtonElement>('[data-navigation]');
+const screenPower = document.querySelector<HTMLButtonElement>('[data-navigation="screen-power"]')!;
+const dpadToggle = document.querySelector<HTMLButtonElement>('#dpad-toggle')!;
+const gestureMode = document.querySelector<HTMLButtonElement>('#gesture-mode')!;
+const dpadButtons = document.querySelector<HTMLElement>('#dpad-buttons')!;
+const screenshot = document.querySelector<HTMLButtonElement>('#screenshot')!;
+const freeze = document.querySelector<HTMLButtonElement>('#freeze')!;
+const record = document.querySelector<HTMLButtonElement>('#record')!;
+const screenshotResult = document.querySelector<HTMLElement>('#screenshot-result')!;
 const status = document.querySelector<HTMLElement>('#status')!;
 const message = document.querySelector<HTMLElement>('#message')!;
 const agentHint = document.querySelector<HTMLElement>('#agent-hint')!;
 const avdPower = document.querySelector<HTMLButtonElement>('#avd-power')!;
 const avdStatus = document.querySelector<HTMLElement>('#avd-status')!;
 
-let state: State = { devices: [], selectedSerial: null, status: 'idle', message: null, quality: 1, source: null };
+let state: State = { devices: [], selectedSerial: null, status: 'idle', message: null, source: null, gestureMode: 'buffered' };
 let chosen = '';
-let chosenQuality: Quality = 1;
-let qualityPending = false;
 let busy = false;
 let loaded = false;
 let started = false;
 let transitionVersion = 0;
+let recordingRequestVersion = 0;
+let recordingStartPending = false;
+let recordingCancelPending = false;
 let localError: string | null = null;
 let lastHeight = 0;
 let sessionID: string | null = null;
@@ -62,6 +68,11 @@ let avdLoading = false;
 let avdPending = false;
 let avdError: string | null = null;
 let avdVersion = 0;
+type ExternalStopTarget = { name: string; serial: string; transportID: string };
+let externalStopVersion = 0;
+let externalStopTarget: ExternalStopTarget | null = null;
+let externalStopConfirmation: { id: string; expiresAt: number } | null = null;
+let externalStopTimer: ReturnType<typeof setTimeout> | null = null;
 let autoVersion = 0;
 let autoWaiting = '';
 const avdKey = (name: string): string => `avd:${name}`;
@@ -83,9 +94,107 @@ function selectedSerial(): string | null {
   return serial && state.devices.some(device => device.serial === serial) ? serial : null;
 }
 
+function selectedMirrorTarget(): { serial: string; transportID: string | null } | null {
+  const serial = selectedSerial();
+  if (!serial) return null;
+  const matches = state.devices.filter(device => device.serial === serial);
+  if (matches.length !== 1) return null;
+  const avd = selectedAvd();
+  if (avd) {
+    const transportID = avd.transportID;
+    return typeof transportID === 'string' && !!transportID && matches[0].transportID === transportID
+      ? { serial, transportID } : null;
+  }
+  const transportID = matches[0].transportID;
+  return transportID === null || (typeof transportID === 'string' && !!transportID)
+    ? { serial, transportID } : null;
+}
+
 function keyForSerial(serial: string): string {
   const avd = mappedAvd(serial);
   return avd ? avdKey(avd.name) : deviceKey(serial);
+}
+
+function externalTarget(avd: Avd | undefined): ExternalStopTarget | null {
+  if (!avd || avd.runID || avd.status === 'stopping' || !avd.serial
+    || selectedSerial() !== avd.serial || !avd.externalStopTransportID) return null;
+  return { name: avd.name, serial: avd.serial, transportID: avd.externalStopTransportID };
+}
+
+function sameExternalTarget(a: ExternalStopTarget | null, b: ExternalStopTarget | null): boolean {
+  return !!a && !!b && a.name === b.name && a.serial === b.serial && a.transportID === b.transportID;
+}
+
+function cancelExternalStop(): void {
+  externalStopVersion++;
+  externalStopTarget = null;
+  externalStopConfirmation = null;
+  if (externalStopTimer !== null) clearTimeout(externalStopTimer);
+  externalStopTimer = null;
+}
+
+async function prepareExternalStop(target: ExternalStopTarget): Promise<void> {
+  cancelExternalStop();
+  externalStopTarget = target;
+  const version = externalStopVersion;
+  const startedAt = Date.now();
+  avdPending = true;
+  avdError = null;
+  render();
+  try {
+    const response = await host.serviceRequest({ method: 'POST', path: '/avds/prepare-stop', body: JSON.stringify(target) });
+    if (version !== externalStopVersion || !sameExternalTarget(target, externalTarget(selectedAvd()))) return;
+    const result = JSON.parse(response.body) as { confirmationID?: unknown; expiresInMs?: unknown; message?: string };
+    if (response.status < 200 || response.status >= 300) throw new Error(result.message || 'Could not prepare emulator power off.');
+    if (typeof result.confirmationID !== 'string' || !result.confirmationID
+      || typeof result.expiresInMs !== 'number' || !Number.isFinite(result.expiresInMs) || result.expiresInMs <= 0) {
+      throw new Error('Invalid emulator confirmation.');
+    }
+    const expiresAt = startedAt + result.expiresInMs;
+    if (expiresAt <= Date.now()) throw new Error('Confirmation expired. Try again.');
+    externalStopConfirmation = { id: result.confirmationID, expiresAt };
+    externalStopTimer = setTimeout(() => {
+      if (version !== externalStopVersion) return;
+      cancelExternalStop();
+      render();
+    }, expiresAt - Date.now());
+  } catch (error) {
+    if (version === externalStopVersion) {
+      cancelExternalStop();
+      avdError = error instanceof Error ? error.message : 'Could not prepare emulator power off.';
+    }
+  } finally {
+    avdPending = false;
+    render();
+  }
+}
+
+async function confirmExternalStop(): Promise<void> {
+  const confirmation = externalStopConfirmation;
+  if (!confirmation || confirmation.expiresAt <= Date.now()
+    || !sameExternalTarget(externalStopTarget, externalTarget(selectedAvd()))) {
+    cancelExternalStop();
+    render();
+    return;
+  }
+  cancelExternalStop();
+  cancelAutoMirror();
+  avdPending = true;
+  avdError = null;
+  ++avdVersion;
+  avdLoading = false;
+  render();
+  try {
+    const response = await host.serviceRequest({ method: 'POST', path: '/avds/stop-external', body: JSON.stringify({ confirmationID: confirmation.id }) });
+    const result = JSON.parse(response.body) as { ok?: boolean; message?: string };
+    if (response.status < 200 || response.status >= 300 || result.ok !== true) throw new Error(result.message || 'Could not power off emulator.');
+    void request('/state');
+  } catch (error) {
+    avdError = error instanceof Error ? error.message : 'Could not power off emulator.';
+  } finally {
+    avdPending = false;
+    void loadAvds(!!avdError);
+  }
 }
 
 async function loadAvds(preserveError = false): Promise<void> {
@@ -99,7 +208,8 @@ async function loadAvds(preserveError = false): Promise<void> {
     if (!Array.isArray(result.devices) || !result.devices.every(avd => typeof avd.name === 'string'
       && (avd.runID === null || (typeof avd.runID === 'string' && !!avd.runID))
        && (avd.serial === null || (typeof avd.serial === 'string' && !!avd.serial))
-       && ['idle', 'running', 'stopping'].includes(avd.status))) throw new Error('Invalid emulator list.');
+       && ['idle', 'running', 'stopping'].includes(avd.status)
+       && (avd.externalStopTransportID === undefined || (typeof avd.externalStopTransportID === 'string' && !!avd.externalStopTransportID)))) throw new Error('Invalid emulator list.');
     if (version !== avdVersion) return;
     avds = result.devices;
     avdLoaded = true;
@@ -138,7 +248,7 @@ async function waitForAvd(name: string, runID: string, version: number): Promise
         await loadAvds();
         if (!current()) return;
         if (busy) throw new Error('Another device request is in progress.');
-        await request('/avds/mirror', { runID, quality: chosenQuality });
+        await request('/avds/mirror', { runID });
         return;
       }
       await new Promise(resolve => setTimeout(resolve, 1000));
@@ -309,6 +419,7 @@ async function loadAccess(): Promise<void> {
 
 function setContext(nextSession: string | null, nextDirectory: string | null): boolean {
   if (sessionID === nextSession && directory === nextDirectory) return false;
+  cancelExternalStop();
   cancelAutoMirror();
   const sessionChanged = sessionID !== nextSession;
   sessionID = nextSession;
@@ -359,42 +470,55 @@ function render(): void {
   select.disabled = busy || (!state.devices.length && !avds.length);
   const selected = selectedAvd();
   const serial = selectedSerial();
+  const mirrorTarget = selectedMirrorTarget();
+  const external = externalTarget(selected);
+  if (externalStopTarget && !sameExternalTarget(externalStopTarget, external)) cancelExternalStop();
+  if (externalStopConfirmation && externalStopConfirmation.expiresAt <= Date.now()) cancelExternalStop();
+  const confirmingExternalStop = !!externalStopConfirmation;
   const canStartAvd = selected?.status === 'idle' && !selected.serial;
   const canStopAvd = selected?.status === 'running' && !!selected.runID;
-  avdPower.hidden = !canStartAvd && !canStopAvd;
+  avdPower.hidden = !canStartAvd && !canStopAvd && !external;
   avdPower.disabled = avdLoading || avdPending || !avdLoaded;
-  avdPower.dataset.action = canStopAvd ? 'stop' : 'start';
-  const avdAction = canStopAvd ? 'Power off emulator' : 'Start emulator';
+  avdPower.dataset.action = canStopAvd || external ? 'stop' : 'start';
+  const avdAction = confirmingExternalStop ? 'Confirm power off emulator' : canStopAvd || external ? 'Power off emulator' : 'Start emulator';
   avdPower.setAttribute('aria-label', `${avdAction}${selected ? ` (${selected.name})` : ''}`);
-  avdPower.title = `${avdAction}${selected ? ` (${selected.name})` : ''}. ${canStopAvd ? 'This powers off the emulator, not just mirroring.' : 'Mirroring starts automatically when Android is ready, if no other mirror is active.'}`;
-  avdStatus.classList.toggle('error', !!avdError && !!selected);
-  avdStatus.textContent = selected ? (avdError || (avdPending ? 'Sending emulator request…'
+  avdPower.title = `${avdAction}${selected ? ` (${selected.name})` : ''}. ${canStopAvd || external ? 'This powers off the emulator, not just mirroring.' : 'Mirroring starts automatically when Android is ready, if no other mirror is active.'}`;
+  avdStatus.classList.toggle('error', !!selected && !!avdError);
+  avdStatus.textContent = selected ? (avdError || (confirmingExternalStop ? `Power off ${selected.name}? Press the power button again to confirm, or select another device to cancel.`
+    : avdPending ? 'Sending emulator request…'
     : selected.status === 'stopping' ? 'Powering off emulator…'
     : autoWaiting === selected.name ? 'Waiting for the emulator to connect. Mirroring will start automatically…'
     : selected.status === 'running' && !serial ? 'After Android boots, refresh devices to start mirroring manually.'
-    : selected.status === 'idle' && selected.serial ? 'This emulator was started outside this panel. You can mirror it, but cannot power it off here.'
+    : selected.status === 'idle' && selected.serial && !external ? 'This emulator was started outside this panel. You can mirror it, but cannot power it off here.'
     : '')) : '';
-  qualitySelect.value = String(chosenQuality);
-  qualitySelect.disabled = busy;
   const restart = state.status === 'live' && serial === state.selectedSerial && !!serial;
   const startLabel = restart ? 'Restart mirroring' : 'Start mirroring';
   const ownedSimulator = !!serial && simulator?.serial === serial && !!simulator.runID;
   const ownershipKnown = !!simulator && (!simulator.runID || !!simulator.serial);
-  const startHint = ownedSimulator
-    ? 'The chat that launched this simulator and its child sessions can get agent access.'
-    : !ownershipKnown
-      ? 'Agent access depends on the device and the chat that started the simulator.'
-      : sessionID
-        ? 'Agents in this chat and its child sessions can read the screen and control the device.'
-        : 'No chat is open. Mirroring will be manual only.';
+  const startHint = serial && !mirrorTarget
+    ? 'Device connection changed or is ambiguous. Click Refresh before starting mirroring.'
+    : mirrorTarget?.transportID === null
+      ? 'Manual mirroring only. This device does not report an ADB transport ID.'
+      : ownedSimulator
+        ? 'The chat that launched this simulator and its child sessions can get agent access.'
+        : !ownershipKnown
+          ? 'Agent access depends on the device and the chat that started the simulator.'
+          : sessionID
+            ? 'Agents in this chat and its child sessions can read the screen and control the device.'
+            : 'No chat is open. Mirroring will be manual only.';
   start.title = `${startLabel}. ${startHint}`;
   start.setAttribute('aria-label', startLabel);
+  start.querySelector('[data-start-icon]')!.toggleAttribute('hidden', restart);
+  start.querySelector('[data-restart-icon]')!.toggleAttribute('hidden', !restart);
   startDescription.textContent = startHint;
-  qualityHint.textContent = qualityPending && restart ? 'Restart mirroring to apply the selected scale.' : '';
-  start.disabled = busy || !serial;
+  start.disabled = busy || !mirrorTarget;
   refresh.disabled = busy;
-  mirrorControls.hidden = !serial || autoWaiting === selected?.name;
-  stop.hidden = !serial || serial !== state.selectedSerial || (state.status !== 'live' && state.status !== 'starting');
+  const targetControlsVisible = !!serial && autoWaiting !== selected?.name;
+  const activeMirror = state.status === 'live' && !!state.selectedSerial;
+  mirrorControls.hidden = !targetControlsVisible && !activeMirror;
+  start.hidden = !targetControlsVisible;
+  freeze.hidden = !targetControlsVisible && !activeMirror;
+  stop.hidden = !targetControlsVisible || serial !== state.selectedSerial || (state.status !== 'live' && state.status !== 'starting');
   stop.disabled = busy;
   simulatorControls.hidden = !simulator?.runID;
   simulatorStop.hidden = !simulator?.runID;
@@ -402,7 +526,35 @@ function render(): void {
   simulatorStop.setAttribute('aria-label', powerLabel);
   simulatorStop.title = `${powerLabel}. This stops the simulator, not just mirroring.`;
   simulatorStop.disabled = simulatorPending || simulator?.status === 'stopping';
-  navigation.forEach(button => { button.disabled = busy || state.status !== 'live' || !state.selectedSerial; });
+  const navigationUnavailable = state.status !== 'live' || !state.selectedSerial || state.frozen === true;
+  navigation.forEach(button => { button.disabled = busy || navigationUnavailable; });
+  gestureMode.disabled = busy || navigationUnavailable;
+  gestureMode.setAttribute('aria-pressed', String(state.gestureMode === 'live'));
+  screenPower.hidden = state.status !== 'live' || state.screenPower !== true;
+  dpadToggle.disabled = busy || navigationUnavailable;
+  if (navigationUnavailable) {
+    dpadButtons.hidden = true;
+    dpadToggle.setAttribute('aria-expanded', 'false');
+  }
+  document.querySelectorAll<HTMLButtonElement>('[data-rotation]').forEach(button => { button.hidden = state.status !== 'live' || state.rotation !== true; });
+  screenshot.disabled = busy || state.status !== 'live' || !state.selectedSerial || state.frozen === true;
+  freeze.disabled = busy || state.status !== 'live' || !state.selectedSerial;
+  freeze.toggleAttribute('data-frozen', !!state.frozen);
+  const freezeLabel = state.frozen ? 'Resume mirror' : 'Freeze mirror';
+  freeze.setAttribute('aria-label', freezeLabel);
+  freeze.title = freezeLabel;
+  freeze.querySelector('[data-freeze-icon]')!.toggleAttribute('hidden', !!state.frozen);
+  freeze.querySelector('[data-resume-icon]')!.toggleAttribute('hidden', !state.frozen);
+  const recordingWaiting = state.recordingMode === 'waiting';
+  record.disabled = busy || state.status !== 'live' || !state.selectedSerial || recordingCancelPending
+    || (recordingWaiting ? !state.recordingStartID : recordingStartPending);
+  const recordLabel = recordingWaiting ? 'Cancel recording start' : state.recording ? 'Stop recording' : 'Start recording';
+  record.setAttribute('aria-label', recordLabel);
+  record.title = `${recordLabel}. Video is saved to ~/Downloads on the OpenChamber host, without audio. Requires FFmpeg.`;
+  record.setAttribute('aria-pressed', String(!!state.recording));
+  record.dataset.active = String(!!state.recording);
+  record.dataset.waiting = String(recordingWaiting);
+  record.querySelector('[data-cancel-recording]')!.toggleAttribute('hidden', !recordingWaiting);
   status.dataset.status = localError ? 'error' : state.status;
   const statusText = localError ? 'Error' : !loaded ? 'Loading devices' : ({
     idle: 'Not mirroring', starting: 'Connecting', live: 'Mirroring', error: 'Error',
@@ -411,7 +563,10 @@ function render(): void {
   const activeLabel = state.devices.find(device => device.serial === activeSerial)?.label;
   const activeDevice = activeLabel || activeSerial;
   const sourceText = state.source === 'video' ? 'Video' : state.source === 'snapshots' ? 'Snapshots' : null;
-  const displayStatus = sourceText && state.status === 'live' ? `${statusText} · ${sourceText}` : statusText;
+  const recordingStatus = recordingWaiting ? 'Waiting for video keyframe' : state.recording
+    ? state.recordingMode === 'stream' ? 'Recording · live stream' : state.recordingMode === 'frames' ? 'Recording · frame fallback' : 'Recording'
+    : recordingStartPending ? 'Preparing recording' : null;
+  const displayStatus = [statusText, ...(state.status === 'live' ? [sourceText, state.frozen ? 'Frozen' : null, recordingStatus] : [])].filter(Boolean).join(' · ');
   status.textContent = activeDevice && activeSerial !== serial ? `${displayStatus} · ${activeDevice}` : displayStatus;
   status.title = [
     activeDevice ? `${displayStatus} · ${activeDevice}` : displayStatus,
@@ -448,17 +603,18 @@ async function request(path: string, body?: object): Promise<void> {
     });
     const next = JSON.parse(response.body) as State;
     if (response.status >= 400 && !Array.isArray(next.devices)) {
+      if ((path === '/mirror/freeze' || path === '/mirror/gesture-mode' || path === '/navigation') && typeof next.message === 'string' && next.message) {
+        localError = next.message;
+        return;
+      }
       throw new Error(next.message || 'The Android Devices service could not complete the request.');
     }
     if (!Array.isArray(next.devices) || !['idle', 'starting', 'live', 'error'].includes(next.status)) {
       throw new Error('Invalid service response');
     }
-    state = version === transitionVersion ? next : { ...next, selectedSerial: state.selectedSerial, status: state.status, message: state.message, quality: state.quality, source: state.source };
+    state = version === transitionVersion ? next : { ...next, selectedSerial: state.selectedSerial, status: state.status, message: state.message, source: state.source, gestureMode: state.gestureMode, rotation: state.rotation, screenPower: state.screenPower, frozen: state.frozen, recording: state.recording, recordingMode: state.recordingMode, recordingStartID: state.recordingStartID };
     loaded = true;
     if (!chosen && state.selectedSerial) chosen = keyForSerial(state.selectedSerial);
-    if (path === '/select' && response.status < 400) qualityPending = false;
-    if (qualityPending && chosenQuality === state.quality) qualityPending = false;
-    if (!qualityPending) chosenQuality = state.quality;
     if (response.status >= 400) localError = next.message || (path === '/navigation'
       ? 'Navigation failed. Check the device connection and try again.'
       : 'The Android Devices service could not complete the request.');
@@ -476,14 +632,68 @@ async function request(path: string, body?: object): Promise<void> {
   }
 }
 
-select.addEventListener('change', () => { cancelAutoMirror(); chosen = select.value; void loadAccess(); });
-qualitySelect.addEventListener('change', () => {
-  chosenQuality = Number(qualitySelect.value) as Quality;
-  qualityPending = chosenQuality !== state.quality;
+async function saveScreenshot(serial: string): Promise<void> {
+  if (busy) return;
+  busy = true;
+  localError = null;
+  screenshotResult.textContent = '';
   render();
-});
-start.addEventListener('click', () => { const serial = selectedSerial(); if (serial) { cancelAutoMirror(); invalidateAccess(); void request('/select', { serial, quality: chosenQuality, sessionID }); } });
-refresh.addEventListener('click', () => { void request('/state'); void loadSimulator(); void bindSimulator(); void loadAvds(); });
+  try {
+    const response = await host.serviceRequest({ method: 'POST', path: '/mirror/screenshot', body: JSON.stringify({ serial }) });
+    const result = JSON.parse(response.body) as { path?: unknown; message?: string };
+    if (response.status < 200 || response.status >= 300) throw new Error(result.message || 'Could not save screenshot.');
+    if (typeof result.path !== 'string' || !result.path) throw new Error('Invalid screenshot response.');
+    await host.toast({ kind: 'success', message: `Screenshot saved: ${result.path}`, copy: { text: result.path }, persistent: true })
+      .catch(() => { screenshotResult.textContent = `Screenshot saved: ${result.path}`; });
+  } catch (error) {
+    localError = error instanceof Error ? error.message : 'Could not save screenshot.';
+  } finally {
+    busy = false;
+    render();
+    if (refreshPending) { refreshPending = false; void request('/state'); }
+  }
+}
+
+async function changeRecording(serial: string, action: 'start' | 'stop' | 'cancel', startID?: string): Promise<void> {
+  if (busy || recordingCancelPending || (action === 'start' && recordingStartPending) || (action === 'cancel' && !startID)) return;
+  const version = ++recordingRequestVersion;
+  if (action === 'start') recordingStartPending = true;
+  else if (action === 'cancel') {
+    recordingStartPending = false;
+    recordingCancelPending = true;
+  }
+  else busy = true;
+  localError = null;
+  screenshotResult.textContent = '';
+  render();
+  try {
+    const response = await host.serviceRequest({ method: 'POST', path: '/mirror/recording', body: JSON.stringify({ serial, action, ...(action === 'cancel' ? { startID } : {}) }) });
+    const result = JSON.parse(response.body) as { ok?: boolean; path?: unknown; message?: string };
+    if (response.status < 200 || response.status >= 300) throw new Error(result.message || 'Could not change recording.');
+    if (action !== 'stop' && result.ok !== true) throw new Error('Invalid recording response.');
+    if (action === 'stop') {
+      if (typeof result.path !== 'string' || !result.path) throw new Error('Invalid recording response.');
+      await host.toast({ kind: 'success', message: `Recording saved: ${result.path}`, copy: { text: result.path }, persistent: true })
+        .catch(() => { screenshotResult.textContent = `Recording saved: ${result.path}`; });
+    }
+  } catch (error) {
+    if (version === recordingRequestVersion && state.status === 'live' && state.selectedSerial === serial) {
+      localError = error instanceof Error ? error.message : 'Could not change recording.';
+    }
+  } finally {
+    if (action === 'start') {
+      if (version === recordingRequestVersion) recordingStartPending = false;
+    }
+    else if (action === 'cancel') recordingCancelPending = false;
+    else busy = false;
+    render();
+    if (action === 'stop' && refreshPending) { refreshPending = false; void request('/state'); }
+  }
+}
+
+select.addEventListener('change', () => { cancelExternalStop(); cancelAutoMirror(); chosen = select.value; void loadAccess(); });
+start.addEventListener('click', () => { const target = selectedMirrorTarget(); if (target) { cancelAutoMirror(); invalidateAccess(); void request('/select', { ...target, sessionID }); } });
+refresh.addEventListener('click', () => { cancelExternalStop(); void request('/state'); void loadSimulator(); void bindSimulator(); void loadAvds(); });
 stop.addEventListener('click', () => { cancelAutoMirror(); invalidateAccess(); void request('/stop', {}); });
 simulatorStop.addEventListener('click', () => {
   const runID = simulator?.runID;
@@ -494,13 +704,41 @@ avdPower.addEventListener('click', () => {
   if (!avdLoaded || avdLoading || avdPending) return;
   if (selected?.status === 'running' && selected.runID) void changeAvd('/avds/stop', { runID: selected.runID });
   else if (selected?.status === 'idle' && !selected.serial) void changeAvd('/avds/start', { name: selected.name });
+  else {
+    const target = externalTarget(selected);
+    if (target) {
+      if (externalStopConfirmation) void confirmExternalStop();
+      else void prepareExternalStop(target);
+    }
+  }
+});
+dpadToggle.addEventListener('click', () => {
+  dpadButtons.hidden = !dpadButtons.hidden;
+  dpadToggle.setAttribute('aria-expanded', String(!dpadButtons.hidden));
 });
 navigation.forEach(button => button.addEventListener('click', () => {
   const action = button.dataset.navigation;
-  if (state.status === 'live' && state.selectedSerial && (action === 'back' || action === 'home' || action === 'recents' || action === 'volume-down' || action === 'volume-up')) {
+  if (state.status === 'live' && state.selectedSerial && !state.frozen && (action === 'back' || action === 'home' || action === 'recents' || action === 'volume-down' || action === 'volume-up' || (action === 'screen-power' && state.screenPower === true) || action === 'dpad-up' || action === 'dpad-down' || action === 'dpad-left' || action === 'dpad-right' || action === 'dpad-center' || ((action === 'rotate-left' || action === 'rotate-right') && state.rotation === true))) {
     void request('/navigation', { action, serial: state.selectedSerial });
   }
 }));
+screenshot.addEventListener('click', () => {
+  if (state.status === 'live' && state.selectedSerial && !state.frozen) void saveScreenshot(state.selectedSerial);
+});
+freeze.addEventListener('click', () => {
+  if (state.status === 'live' && state.selectedSerial) void request('/mirror/freeze', { serial: state.selectedSerial, frozen: !state.frozen });
+});
+gestureMode.addEventListener('click', () => {
+  if (state.status === 'live' && state.selectedSerial && !state.frozen) {
+    void request('/mirror/gesture-mode', { serial: state.selectedSerial, mode: state.gestureMode === 'live' ? 'buffered' : 'live' });
+  }
+});
+record.addEventListener('click', () => {
+  if (state.status === 'live' && state.selectedSerial) {
+    if (state.recordingMode === 'waiting') void changeRecording(state.selectedSerial, 'cancel', state.recordingStartID);
+    else void changeRecording(state.selectedSerial, state.recording ? 'stop' : 'start');
+  }
+});
 
 host.onServiceEvent(({ topic, data }) => {
   if (topic === 'android-devices-avds-changed') {
@@ -521,11 +759,15 @@ host.onServiceEvent(({ topic, data }) => {
   if (!['idle', 'starting', 'live', 'error'].includes(update.status)) return;
   const previous = state;
   const transitionChanged = update.selectedSerial !== previous.selectedSerial || update.status !== previous.status || update.message !== previous.message;
+  if (update.selectedSerial !== previous.selectedSerial || update.status !== previous.status
+    || (previous.recordingMode === 'waiting' && update.recordingMode === 'waiting'
+      && !!previous.recordingStartID && !!update.recordingStartID && update.recordingStartID !== previous.recordingStartID)) {
+    recordingRequestVersion++;
+    recordingStartPending = false;
+  }
   transitionVersion++;
-  state = { ...state, selectedSerial: update.selectedSerial, status: update.status, message: update.message, quality: update.quality, source: update.source };
+  state = { ...state, selectedSerial: update.selectedSerial, status: update.status, message: update.message, source: update.source, gestureMode: update.gestureMode, rotation: update.rotation, screenPower: update.screenPower, frozen: update.frozen, recording: update.recording, recordingMode: update.recordingMode, recordingStartID: update.recordingStartID };
   if (autoWaiting && (update.status === 'live' || update.status === 'starting')) cancelAutoMirror();
-  if (qualityPending && chosenQuality === state.quality) qualityPending = false;
-  if (!qualityPending) chosenQuality = state.quality;
   if (update.selectedSerial && (!chosen || chosen === keyForSerial(previous.selectedSerial || ''))) chosen = keyForSerial(update.selectedSerial);
   if (transitionChanged) {
     localError = null;

@@ -51,8 +51,10 @@ afterAll(() => {
 test("resolves only unique local ordinary AVD transports without probing physical or preview devices", async () => {
   setup({ inventories: [[device, "phone device usb:1 transport_id:2",
     "emulator-5556 device usb:2 transport_id:3",
-    "emulator-5558 device model:Compose_Preview_Simulator device:simulator transport_id:4",
-    "emulator-5560 offline transport_id:5"].join("\n")] });
+    "emulator-5558 device product:simulator_future model:Future_Model device:simulator transport_id:4",
+    "emulator-5560 offline transport_id:5",
+    "emulator-5562 device device:simulator transport_id:6",
+    "emulator-5564 device model:Compose_Preview_Simulator transport_id:7"].join("\n")] });
   expect(await resolveInstallTarget("Pixel_8")).toEqual(target);
   expect(calls()).toEqual([["devices", "-l"], ["-t", "1", "shell", "getprop", "ro.boot.qemu.avd_name"]]);
   expect(validAvdName("Pixel_8")).toBe(true);

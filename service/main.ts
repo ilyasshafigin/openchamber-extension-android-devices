@@ -1,14 +1,19 @@
 import http from "node:http";
 import { realpathSync, statSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { homedir } from "node:os";
+import { isAbsolute, join } from "node:path";
 import {
   createServiceHost, readSurfaceControlNotice, readSurfaceInputBatch,
   SURFACE_FRAME_WAIT_MS,
 } from "@openchamber/sdk";
-import { adbInventory, awaitAvdDisplay, Controller, isStandaloneSimulator, sameGeometry, simulatorTransport, type AgentWrite } from "./controller";
+import { adbInventory, isStandaloneSimulator, simulatorTransport } from "./adb-inventory";
+import { awaitAvdDisplay, Controller, isDpadAction, sameGeometry, type AgentWrite } from "./controller";
 import { Grants, validSession } from "./grants";
 import { Simulator } from "./simulator";
 import { Avds } from "./avds";
+import { consolePort } from "./avd-console";
 import { stageApk, validApkPath } from "./apk";
 import { installApkOnAvd, resolveInstallTarget, validAvdName, type InstallTarget } from "./install";
 
@@ -93,6 +98,15 @@ async function json(req: http.IncomingMessage, max = 4096): Promise<Record<strin
     const value: unknown = JSON.parse(await body(req, max));
     return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
   } catch { return null; }
+}
+
+function dockFrame(req: http.IncomingMessage) {
+  const viewer = req.headers["x-surface-viewer"];
+  const sequence = req.headers["x-surface-frame-seq"];
+  if (typeof viewer !== "string" || !/^[^\s,]+$/.test(viewer) ||
+      typeof sequence !== "string" || !/^[1-9]\d*$/.test(sequence)) return null;
+  const seq = Number(sequence);
+  return Number.isSafeInteger(seq) ? { viewer, seq } : null;
 }
 
 function agentAccess(res: http.ServerResponse, url: URL) {
@@ -309,10 +323,42 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
   const action = agentRoutes.get(key);
   if (action) return agent(req, res, action);
   if (req.headers.authorization !== `Bearer ${token}`) {
-    return send(res, 401, url.pathname === "/agent-access" || url.pathname.startsWith("/avds")
+    return send(res, 401, url.pathname === "/agent-access" || url.pathname.startsWith("/avds") ||
+       url.pathname === "/mirror/freeze" || url.pathname === "/mirror/recording" || url.pathname === "/mirror/gesture-mode"
       ? { message: "Unauthorized." } : { error: "unauthorized" });
   }
   if (key === "GET /avds") return send(res, 200, await avds.list());
+  if (key === "POST /avds/prepare-stop" || key === "POST /avds/stop-external") {
+    const value = await json(req);
+    const prepare = key === "POST /avds/prepare-stop";
+    const { name, serial, transportID, confirmationID } = value ?? {};
+    const valid = prepare
+      ? value && Object.keys(value).length === 3 && validAvdName(name) && typeof serial === "string" &&
+        consolePort(serial) !== null && typeof transportID === "string" && /^[1-9][0-9]{0,18}(?![\s\S])/.test(transportID)
+      : value && Object.keys(value).length === 1 && typeof confirmationID === "string" &&
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\s\S])/.test(confirmationID);
+    if (!valid) return send(res, 400, { message: "Invalid external virtual device stop request." });
+    if (shuttingDown) return send(res, 503, { message: "Android Devices is shutting down." });
+    const cancel = new AbortController();
+    const onClose = () => cancel.abort();
+    res.once("close", onClose);
+    const signal = AbortSignal.any([cancel.signal, shutdownSignal.signal]);
+    const allowed = () => !signal.aborted && !shuttingDown && !aborted(req, res);
+    try {
+      if (prepare) {
+        const confirmation = await avds.prepareExternalStop(
+          { avd: name as string, serial: serial as string, transportID: transportID as string }, signal, allowed);
+        if (allowed()) send(res, 200, confirmation);
+      } else {
+        const target = await avds.stopExternal(confirmationID as string, signal, allowed);
+        controller.stopSelectedTransport(target.serial, target.transportID);
+        if (allowed()) send(res, 200, { ok: true });
+      }
+    } catch (error) {
+      if (allowed()) send(res, 409, { message: error instanceof Error ? error.message : "Could not stop the external virtual device." });
+    } finally { res.off("close", onClose); }
+    return;
+  }
   if (key === "POST /avds/start" || key === "POST /avds/stop") {
     const value = await json(req);
     const field = key === "POST /avds/start" ? "name" : "runID";
@@ -333,30 +379,32 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
   }
   if (key === "POST /avds/mirror") {
     const value = await json(req);
-    if (!value || Object.keys(value).length !== 2 || typeof value.runID !== "string" || !value.runID ||
-        (value.quality !== 1 && value.quality !== 2 && value.quality !== 3)) {
+    if (!value || Object.keys(value).length !== 1 || typeof value.runID !== "string" || !value.runID) {
       return send(res, 400, { message: "Invalid virtual device mirroring request." });
     }
-    const { runID, quality } = value;
+    const { runID } = value;
     const revision = controller.mirrorRevision();
     const unavailable = () => send(res, 409, { message: "The virtual device or mirroring is no longer available." });
     if (shuttingDown || revision === null || mirrorRequests || simulator.state.status === "starting") return unavailable();
     const device = await avds.ready(runID);
     if (aborted(req, res)) return;
     if (!device) return unavailable();
+    const { transportID } = device;
     const waitingBlocked = () => shuttingDown || aborted(req, res) || !avds.isRunning(runID, device.name) ||
-      controller.mirrorRevision() !== revision || mirrorRequests > 0 || simulator.state.status === "starting";
-    let transportID: string | null;
-    try { transportID = await awaitAvdDisplay(device.serial, waitingBlocked); }
+      controller.mirrorRevision() !== revision || mirrorRequests > 0 || simulator.state.status === "starting" ||
+      controller.owns(device.serial) || simulator.blocksSelection(device.serial);
+    let ready: boolean;
+    try { ready = await awaitAvdDisplay(device, waitingBlocked); }
     catch (error) {
       if (aborted(req, res)) return;
       if (waitingBlocked()) return unavailable();
       return send(res, 503, { message: error instanceof Error ? error.message : "Virtual device screen is not ready." });
     }
-    if (!transportID || waitingBlocked()) return unavailable();
+    if (!ready || waitingBlocked()) return unavailable();
     return serial(async () => {
       const blocked = () => shuttingDown || aborted(req, res) || !avds.isRunning(runID, device.name) ||
-        controller.mirrorRevision() !== revision || mirrorRequests > 1 || simulator.state.status === "starting";
+        controller.mirrorRevision() !== revision || mirrorRequests > 1 || simulator.state.status === "starting" ||
+        controller.owns(device.serial) || simulator.blocksSelection(device.serial);
       if (blocked() || mirrorRequests) return unavailable();
       mirrorRequests++;
       try {
@@ -364,7 +412,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
         try { current = simulatorTransport(await adbInventory(AbortSignal.timeout(600)), device.serial); }
         catch { return unavailable(); }
         if (blocked() || !current || current.transportID !== transportID || isStandaloneSimulator(current.fields)) return unavailable();
-        const status = await controller.select(device.serial, quality, undefined, blocked);
+        const status = await controller.select(device.serial, transportID, undefined, blocked);
         if (aborted(req, res)) return;
         return status === 200 ? send(res, 200, controller.state) :
           status === 409 || status === 400 ? unavailable() : send(res, status, controller.state);
@@ -395,9 +443,9 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
     if (typeof selected !== "string" || !selected) {
       return send(res, 400, { ...controller.state, message: "Select a device." });
     }
-    const quality = value && typeof value === "object" && "quality" in value ? value.quality : 1;
-    if (quality !== 1 && quality !== 2 && quality !== 3) {
-      return send(res, 400, { ...controller.state, message: "Invalid mirroring quality." });
+    const transportID = value && typeof value === "object" && "transportID" in value ? value.transportID : undefined;
+    if (transportID !== null && (typeof transportID !== "string" || !/^[1-9][0-9]{0,18}(?![\s\S])/.test(transportID))) {
+      return send(res, 400, { ...controller.state, message: "Invalid device ADB transport ID." });
     }
     const sessionID = value && typeof value === "object" && "sessionID" in value ? value.sessionID : null;
     if (sessionID !== null && !validSession(sessionID)) {
@@ -405,7 +453,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
     }
     return manualMirror(async () => {
       if (aborted(req, res)) return;
-      const status = await controller.select(selected, quality, ({ target }) => {
+      const status = await controller.select(selected, transportID, ({ target }) => {
         if (controller.owns(selected)) {
           const owner = simulator.ownerFor(selected);
           if (owner) {
@@ -414,11 +462,95 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
           }
         } else if (sessionID !== null) publishAccess(sessionID, target);
       }, () => simulator.blocksSelection(selected));
-      if (!aborted(req, res)) send(res, status, controller.state);
+      if (!aborted(req, res)) send(res, status, status === 409
+        ? { ...controller.state, message: "The selected device or its ADB transport changed. Refresh the device list and try again." }
+        : controller.state);
     });
   }
   if (key === "POST /stop") {
     return manualMirror(() => { controller.stop(); send(res, 200, controller.state); });
+  }
+  if (key === "POST /mirror/freeze" || key === "POST /mirror/recording" || key === "POST /mirror/gesture-mode") {
+    const value = await json(req);
+    const context = dockFrame(req);
+    const target = value?.serial;
+    const canceling = key === "POST /mirror/recording" && value?.action === "cancel";
+    if (!value || Object.keys(value).length !== (canceling ? 3 : 2) || typeof target !== "string" || !target || !context) {
+      return send(res, 400, { message: "Invalid mirror request or missing viewer frame." });
+    }
+    const permitted = () => !shuttingDown && !aborted(req, res) && mirrorRequests === 0;
+    const changed = { message: "The mirror frame, device or viewer changed." };
+    if (key === "POST /mirror/gesture-mode") {
+      const mode = value.mode;
+      if (mode !== "buffered" && mode !== "live") return send(res, 400, { message: "Invalid gesture mode." });
+      return serial(() => {
+        if (aborted(req, res)) return;
+        if (!permitted() || !controller.setGestureMode(target, mode, context)) return send(res, 409, changed);
+        return send(res, 200, controller.state);
+      });
+    }
+    if (key === "POST /mirror/freeze") {
+      const frozen = value.frozen;
+      if (typeof frozen !== "boolean") return send(res, 400, { message: "Invalid freeze request." });
+      return serial(() => {
+        if (aborted(req, res)) return;
+        if (!permitted() || !controller.freeze(target, frozen, context)) return send(res, 409, changed);
+        if (frozen) writeEpoch++;
+        return send(res, 200, controller.state);
+      });
+    }
+    if (value.action === "start") {
+      const cancel = new AbortController();
+      const onClose = () => cancel.abort();
+      res.once("close", onClose);
+      const signal = AbortSignal.any([cancel.signal, shutdownSignal.signal]);
+      try {
+        const starting = await serial(() => controller.beginRecording(target, context, signal, permitted));
+        const prepared = "ready" in starting ? await starting.ready : starting;
+        const result = "acknowledge" in prepared ? prepared.acknowledge() : prepared;
+        if (!aborted(req, res)) return send(res, result.status, "message" in result ? { message: result.message } : { ok: true });
+        return;
+      } finally { res.off("close", onClose); }
+    }
+    if (canceling) {
+      if (typeof value.startID !== "string" ||
+          !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\s\S])/.test(value.startID)) {
+        return send(res, 400, { message: "Invalid recording start identifier." });
+      }
+      const startID = value.startID;
+      return serial(() => {
+        if (aborted(req, res)) return;
+        return permitted() && controller.cancelRecording(target, startID, context)
+          ? send(res, 200, { ok: true }) : send(res, 409, changed);
+      });
+    }
+    if (value.action === "stop") {
+      const stopping = await serial(() => permitted() ? controller.endRecording(target, context) : null);
+      if (aborted(req, res)) return;
+      if (!stopping) return send(res, 409, changed);
+      const result = await stopping.finished;
+      if (!aborted(req, res)) return send(res, "path" in result ? 200 : 502, result);
+      return;
+    }
+    return send(res, 400, { message: "Invalid recording action." });
+  }
+  if (key === "POST /mirror/screenshot") {
+    const value = await json(req);
+    if (!value || Object.keys(value).length !== 1 || typeof value.serial !== "string" || !value.serial) {
+      return send(res, 400, { message: "Invalid screenshot request." });
+    }
+    const target = value.serial;
+    return serial(async () => {
+      const result = await controller.mirrorScreenshot(target);
+      if (!result.data) return send(res, result.status, { message: result.message ?? "Could not capture the device screenshot." });
+      const path = join(homedir(), "Downloads", `android-screenshot-${randomUUID()}.png`);
+      try {
+        await writeFile(path, result.data, { flag: "wx", mode: 0o600 });
+        return send(res, 200, { path });
+      } catch {
+        return send(res, 500, { message: "Could not save the screenshot to Downloads." });
+      }
+    });
   }
   if (key === "POST /navigation") {
     let value: unknown;
@@ -429,14 +561,20 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
         Object.keys(value).some((key) => key !== "action" && key !== "serial") ||
         !("action" in value) || !("serial" in value) ||
         (value.action !== "back" && value.action !== "home" && value.action !== "recents" &&
-          value.action !== "volume-down" && value.action !== "volume-up") ||
+          value.action !== "volume-down" && value.action !== "volume-up" && value.action !== "screen-power" &&
+          value.action !== "rotate-left" && value.action !== "rotate-right" && !isDpadAction(value.action)) ||
         typeof value.serial !== "string" || !value.serial) {
       return send(res, 400, { ...controller.state, message: "Invalid navigation request." });
     }
     const { action, serial: target } = value;
-    const viewer = String(req.headers["x-surface-viewer"] ?? "");
+    const dpad = isDpadAction(action);
+    const context = dpad ? dockFrame(req) : null;
+    if (dpad && !context) return send(res, 400, { message: "Missing or invalid viewer frame." });
+    const viewer = context?.viewer ?? String(req.headers["x-surface-viewer"] ?? "");
     return serial(async () => {
-      const result = await controller.navigation(action, target, viewer);
+      if (dpad && aborted(req, res)) return;
+      if (dpad && (shuttingDown || mirrorRequests)) return send(res, 409, { message: "The mirror changed." });
+      const result = await controller.navigation(action, target, viewer, context?.seq);
       send(res, result.status, result.message ? { ...controller.state, message: result.message } : controller.state);
     });
   }

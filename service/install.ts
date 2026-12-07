@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { adbInventory, childEnvironment, isStandaloneSimulator, simulatorTransport } from "./controller";
+import { adbInventory, childEnvironment, isStandaloneSimulator, simulatorTransport } from "./adb-inventory";
 
 export type InstallTarget = { avd: string; serial: string; transportID: string };
 

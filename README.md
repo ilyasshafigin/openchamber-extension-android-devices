@@ -2,168 +2,198 @@
 
 English · [Русский](README.ru.md)
 
-This extension displays a live Android device screen beside the chat and starts
-saved Android Studio emulators.
+This extension mirrors Android screens beside the chat, starts saved Android
+Studio emulators, and can launch a ready APK in Android Simulator.
 
 <img src="assets/android-devices-mirroring.png" alt="An Android emulator mirrored in the Android Devices panel" width="440">
 
-## Installation and use
+## Install and start mirroring
 
-In OpenChamber, open **Settings → Extensions**, paste the URL below, and
-confirm installation and service launch:
+In OpenChamber, open **Settings → Extensions**, paste the URL below, and confirm
+installation and service launch:
 
 <https://github.com/ilyasshafigin/openchamber-extension-android-devices>
 
-Requires OpenChamber 2.8.0 or later on macOS or Linux and `adb`. Install tools
-on the machine running OpenChamber and make them available in the service’s
-`PATH`.
+Requires OpenChamber 2.8.0 or later on macOS or Linux. Install required tools on
+the machine running OpenChamber and make them available in the service's `PATH`:
 
-- **ADB** — for mirroring and APK operations. Install with `brew install --cask android-platform-tools`
-  on macOS or `sudo apt install adb` on Debian/Ubuntu. If the Android SDK
-  already provides `adb`, add its `platform-tools` directory to `PATH`.
-- **FFmpeg** — for video. Install with `brew install ffmpeg` or `sudo apt install ffmpeg`.
-  Without FFmpeg, the extension displays snapshots instead of video.
-- **Android Emulator** — for starting AVDs. Install it from SDK Manager in
-  Android Studio, or run `sdkmanager "emulator"` if Android SDK Command-Line
+- **ADB** — required for mirroring and APK operations. Install with
+  `brew install --cask android-platform-tools` on macOS or `sudo apt install adb`
+  on Debian/Ubuntu. If the Android SDK already provides ADB, add its
+  `platform-tools` directory to `PATH`.
+
+Open **Android Devices**, select a device, and click **Start mirroring**.
+
+Other tools are needed only for these features:
+
+- **FFmpeg** — required for video mirroring and recording. Install with
+  `brew install ffmpeg` or `sudo apt install ffmpeg`. Without it, mirroring uses
+  PNG snapshots instead of video.
+- **Android Emulator** — required to start AVDs. Install it through SDK Manager
+  in Android Studio or run `sdkmanager "emulator"` if Android SDK Command-Line
   Tools are installed.
 - **[Android CLI](https://developer.android.com/tools/agents/android-cli)** —
-  lets the agent read screen elements on phones and ordinary AVDs. Follow the
-  platform-specific install steps at the link, then check `android layout --help`.
+  required for the agent to read screen elements on phones and ordinary AVDs.
+  Follow the platform-specific installation steps and check
+  `android layout --help`.
 - **[Android Simulator](https://github.com/yschimke/android-simulator#install)**
-  — only for launching APKs in the headless simulator. Install it separately;
-  the extension looks for `android-simulator` on `PATH` and in `~/.local/bin`.
-  The simulator needs an Android SDK platform, and its archive distribution
-  needs Java 21.
+  — required only to launch APKs in the headless simulator. Install it
+  separately; the extension looks for `android-simulator` on `PATH` and in
+  `~/.local/bin`. It needs an Android SDK platform; its archive distribution
+  also needs Java 21.
 
-To see the screen, open **Android Devices**, select a device, and click
-**Start mirroring**. Click **Stop mirroring** when you're done.
-
-Mirroring supports physical Android devices and emulators. On devices that
-list `motionevent` in `adb shell input` help, a swipe sends a press, movement,
-and release separately, so the device receives movement before the mouse
-button is released. On devices without that command, a click or swipe is sent
-as `input tap` or `input swipe` when you release the button. In PNG mode,
-visual response is limited by the snapshot rate. On Android 15 and later,
-you can scroll with a mouse wheel or trackpad if the app accepts mouse scrolling.
+## Control a mirrored device
 
 The **Back**, **Home**, **Recents**, **Volume Down**, and **Volume Up** buttons
-control the device currently being mirrored. With manual control enabled and the
-mirror focused, you can type, press **Backspace** and **Enter**, and paste text
-with **⌘V / Ctrl+V**. The extension sends text through `adb shell input` without
-writing it to the Android clipboard. This works only for characters Android can
-convert to key presses; Cyrillic, emoji, and combined characters may not work.
-Text containing a literal `%s` is rejected because the Android command would
-replace it with a space. Multitouch is not supported. Android secure windows may
-not be visible.
+control the displayed device. You can save a full-resolution PNG to
+`~/Downloads` on the OpenChamber host; the confirmation includes a copyable
+path. When supported, the screen controls can also rotate the display left or
+right:
 
-### How mirroring works
+- For ordinary AVDs, rotation changes Android's orientation and turns off
+  auto-rotate; turn it back on in Android quick settings.
+- For physical devices, auto-rotate must already be off and ADB must support
+  rotation.
+- For Android Simulator instances launched by the extension, ADB must support a
+  rotation command.
 
-**ADB** lists devices and sends control commands. **FFmpeg** converts H.264 from
-`adb screenrecord` into JPEG frames for the OpenChamber Shared Surface. On
-startup, the service requests a PNG through `adb screencap` without waiting for
-video. If the video stream is silent, has ended, or FFmpeg is unavailable, the
-screen is refreshed with PNG snapshots, with a 100 ms pause after processing
-each snapshot.
+If rotation support changes while mirroring, restart mirroring to check again.
+Apps that enforce their own orientation may not rotate. The screen power button
+is available for physical devices and ordinary AVDs, but not Android Simulator.
 
-The **Video** or **Snapshots** status indicates the source of the latest frame.
-The **1:1** (default), **1:2**, or **1:3** scale applies to video and snapshots
-when mirroring starts or restarts. ADB captures full-size PNGs; at **1:2** and
-**1:3**, FFmpeg reduces a snapshot before sending it to the mirror panel. If
-resizing fails or does not reduce the file size, the panel receives the
-original PNG and scales it when rendering. Agent-requested snapshots remain
-full-size. Click **Restart mirroring** to restart the video stream for the
-current device.
+**Freeze** holds the latest frame while capture continues; device input is
+unavailable until you click **Resume**. The toolbar's D-pad arrows and **OK**
+send directional and select input; the effect depends on the app. With manual
+control enabled and the mirror focused, you can type, press **Backspace** and
+**Enter**, and paste with **⌘V / Ctrl+V**. Text is sent through
+`adb shell input`, not copied to the Android clipboard. Only characters Android
+can convert to key presses work reliably; Cyrillic, emoji, and combined
+characters may not work. Text containing a literal `%s` is rejected. Multitouch
+is not supported, and Android secure windows may not be visible.
 
-The latest frame is kept in memory only and disappears from the panel when
-mirroring stops. There is no separate port for viewing or recording the screen
-to a file. The panel's status hint lists the tools in use.
+Mirroring works with physical devices and emulators. Devices whose
+`adb shell input` supports `motionevent` can receive press, movement, and
+release separately. This also applies to Android Simulator 0.33.0 and later
+when launched by the extension. By default, a click or swipe is sent as
+`input tap` or `input swipe` when the mouse button is released. Use **Live drag**
+to send press, movement, and release as they happen when supported; otherwise,
+input falls back to the buffered behavior. This setting applies only to the
+current mirror. In snapshot mode, visual response depends on the snapshot rate.
+Mouse-wheel or trackpad scrolling works on physical devices and ordinary
+emulators running Android 15 or later, if the app accepts mouse scrolling.
 
-### Starting an Android Studio emulator
+### Video, snapshots, and recordings
 
-Install Android Emulator through SDK Manager and create a virtual device (AVD)
-in Android Studio. In **Android Devices**, select an AVD from the device list
-and click the **Start emulator** icon. The emulator starts without a separate
-window and without installing an app. Once the AVD connects to ADB, the panel
-automatically opens its mirror if that AVD is still selected and no other
-mirror is open. Automatic startup does not give the agent screen access. If the
-mirror does not open, click **Refresh devices** beside the list, then
-**Start mirroring**.
+The **Video** or **Snapshots** status shows the source of the latest frame. The
+extension initially requests a PNG without waiting for video; if the ADB video
+stream is silent, ends, or FFmpeg is unavailable, it continues with snapshots.
+For ordinary devices with a verified ADB transport ID, it retries the video
+stream automatically while snapshots remain available. It does not reconnect
+to another device if a transport change is detected. Android Simulator
+instances launched by the extension remain PNG-only and do not get automatic
+video retries. **Restart mirroring** restarts the video stream for the current
+device.
 
-**Power off emulator** shuts down only an instance started from the panel.
-**Stop mirroring** stops the display but does not shut down the emulator.
-Closing the panel does not shut it down either; when the extension service
-stops, it requests shutdown of emulators it started. An existing installation
-of the extension may request new permission to run `emulator`.
+The extension sends frames without resizing them; OpenChamber fits them to the
+panel. The next snapshot request waits 25 ms after processing the previous one;
+this is not a guaranteed frame interval. Agent-requested screenshots remain
+full-size.
 
-### Launching a ready APK with Android Simulator
+You can record the mirror as an MP4 in `~/Downloads` on the OpenChamber host.
+Recordings have no audio and are limited to 10 minutes. With a usable ADB video
+stream, recording saves the original H.264 after waiting for a keyframe; it does
+not re-encode or start a second capture. You can cancel while waiting for the
+keyframe. Otherwise, it records mirror frames with FFmpeg and requires its
+`libx264` encoder. Freeze does not pause recording of the original stream; in
+fallback recording it repeats the held frame.
+If the original stream ends or restarts, its recording is finalized rather than
+attached to the replacement stream.
+Stopping or switching the mirror, or normal service shutdown, finalizes an
+active recording. Stopping the mirror also removes its latest frame from the
+panel.
 
-Install `android-simulator` and prepare an APK. The extension does not build the
-app or download an APK. No Gradle project or build is required for launching;
-only a ready APK is needed. An example relative path is
-`app/build/outputs/apk/debug/app-debug.apk`; this is an example, not a required
-path.
+## Start or stop an Android Studio emulator
 
-1. Open **Android Devices** in the chat from which the agent should be allowed
-   to launch the APK.
-2. Ask the agent to launch the ready APK. The `android_devices_launch` tool
-   accepts `apkPath`, a relative path to one APK inside the current chat
-   directory. It must point to an existing `.apk` file, and OpenCode checks
-   launch permission separately.
-3. The extension runs `android-simulator` directly to install the APK in a new
-   headless Robolectric simulator, then opens the app's launcher Activity and
-   displays its screen. After the first frame, the launching chat and its
-   descendant sessions get screen access.
+Install Android Emulator through Android Studio's SDK Manager and create an
+AVD. In **Android Devices**, select it and click **Start emulator**. It starts
+without a separate window or app installation. When it connects to ADB, the
+panel opens its mirror automatically if the AVD is still selected and no other
+mirror is open. This does not give the agent screen access; if the mirror does
+not open, click **Refresh devices**, then **Start mirroring**.
 
-Launch only trusted builds. Android Simulator executes APK code in a JVM on the
-computer running OpenChamber; `offline` is not an isolated sandbox. The
-simulator does not replace testing on an Android Emulator or physical device.
-**Stop mirroring** stops only the display. Use the separate simulator shutdown
-button to end the JVM. An existing installation of the extension may request
-permission to run `android-simulator`.
+**Power off emulator** shuts down the selected AVD. For an AVD started outside
+the panel, confirm by pressing the power button again when prompted. External
+shutdown is available for recognized AVDs on macOS and Linux with local ADB and
+a standard authenticated emulator console. **Stop mirroring** only stops the
+display; it does not shut down the emulator. Closing the panel does not shut it
+down either. When the extension service stops, it requests shutdown of
+emulators it started. An existing extension installation may request new
+permission to run `emulator`.
 
-### Installing an APK on a running Android Emulator
+## Launch or install an APK
 
-Open **Android Devices** in the current chat and ask the agent to install an APK
-on a specific, running ordinary AVD. The `android_devices_install` tool accepts
-a relative `apkPath` and the exact `avd` name. OpenCode checks install
-permission separately. Installation is limited to the AVD's primary user;
-physical devices and `android-simulator` devices are not targets for this tool.
-The tool does not launch an Activity or change mirror access. If an app with the
-same package identifier is already installed on the AVD, this operation does
-not replace that app (`adb install -R`).
+### Launch a ready APK in Android Simulator
 
-### Sharing control with an agent
+Prepare a trusted, ready APK and install `android-simulator`. The extension
+does not build apps or download APKs; a Gradle project is not needed. In the
+chat that should have access, open **Android Devices** and ask the agent to
+launch the APK. The `android_devices_launch` tool accepts `apkPath`, a relative
+path to one existing `.apk` inside the current chat directory. OpenCode checks
+launch permission separately.
+
+The extension runs `android-simulator` directly to install the APK in a new
+headless Robolectric simulator, open its launcher Activity, and display the
+screen. The APK must have a launcher Activity. Android Simulator chooses the
+form factor from the APK. After the first frame, the launching chat and its
+descendant sessions get screen access.
+
+Android Simulator executes APK code in a JVM on the computer running
+OpenChamber; `offline` is not an isolated sandbox. Launch only trusted builds.
+This simulator does not replace testing on Android Emulator or a physical
+device. **Stop mirroring** stops only the display; use the separate simulator
+shutdown button to end the JVM. An existing extension installation may request
+new permission to run `android-simulator`.
+
+### Install an APK on a running Android Emulator
+
+In the current chat, ask the agent to install an APK on a specific, running
+ordinary AVD. The `android_devices_install` tool accepts a relative `apkPath`
+and the exact AVD name. OpenCode checks install permission separately.
+Installation targets only the AVD's primary user; physical devices and Android
+Simulator devices are not supported. This operation does not launch an Activity
+or change mirror access. If the same package is already installed, it is not
+replaced (`adb install -R`).
+
+## Share screen access with an agent
 
 In **Settings → Extensions**, allow the OpenCode plugin to run. For a connected
 device, click **Start mirroring** or **Restart mirroring** from the chat that
-should have access. Once the first frame appears, that chat's agent and agents
-in all descendant sessions get access. Parent and sibling chats do not. Starting
-without an open chat leaves mirroring under manual control. To give another chat
-access, restart mirroring from that chat. Mirror access is inherited; permission
-to launch or install an APK is not.
+should get access. Once the first frame appears, that chat's agent and agents
+in its descendant sessions can use the screen tools; parent and sibling chats
+cannot. Starting without an open chat leaves mirroring under manual control.
+Agent access to an ordinary connected device requires an ADB transport ID;
+devices without one remain under manual control. To give another chat access
+to a device with a transport ID, restart mirroring from that chat. For an
+Android Simulator launched by the extension, access stays with the launching
+chat and its descendants; restarting the display does not transfer it.
 
-For a simulator launched by the extension, restarting the display does not
-transfer access: it remains with the launching chat and its descendants.
-Stopping the display or disconnecting the device revokes the active grant.
+The agent can read the screen hierarchy, request a screenshot, tap, swipe, and
+go back. It can tap by coordinates or find an element by exact text or full
+`resource-id`; if there are no matches, multiple matches, or the element cannot
+be tapped, it does not tap anything. The simulator's hierarchy is read with
+`adb shell uiautomator dump`; other devices require Android CLI on the
+OpenChamber host. These tools are available to local OpenCode running on the
+same computer and as the same user as OpenChamber.
 
-Tools are available to local OpenCode running on the same computer and as the
-same user as OpenChamber. The agent can read the screen hierarchy, request a
-screenshot, tap, swipe, and go back. A tap can use coordinates, or the agent can
-find an element by exact text or full `resource-id`. If there are no matches,
-multiple matches, or the element cannot be tapped, the tool does not tap
-anything. For a simulator launched by the extension, the element list is read
-with `adb shell uiautomator dump` over the pinned ADB transport. Other devices
-require the `android` command from Android CLI on the computer running OpenChamber.
+While manual control is active, the agent can read the screen but cannot send
+input. Click **Hand back to agent** to allow input again; a command already sent
+to the device cannot be cancelled. Screenshots and hierarchy data are not sent
+automatically, but requested results are visible to the model and may remain
+in chat history. Stop mirroring or disconnect the device to revoke active
+screen access. This access is separate from permission to launch or install an
+APK. The extension's restriction does not remove ADB access through a terminal.
 
-While you control the screen, the agent can read it but cannot send input. To
-allow input again, release control with **Hand back to agent**. A command
-already sent to the device cannot be cancelled.
-
-Screenshots and hierarchy data are not sent automatically. If the agent requests
-them, the result is visible to the model and may remain in chat history. Stop
-mirroring before opening sensitive information if you do not want to give the
-agent access. This restriction applies only to the extension tools; it does not
-remove ADB access through a terminal.
+## Troubleshooting
 
 If mirroring reports an access-publication error after a crash, close other
 OpenChamber instances. Then remove the remaining
@@ -183,10 +213,9 @@ bun test ./service/apk.test.ts ./service/avds.test.ts ./service/install.test.ts
 ANDROID_DEVICES_TEST_BUNDLE=1 bun test ./service/service.test.ts ./plugin/integration.test.js
 ```
 
-Tests use stub `adb`, `ffmpeg`, `android`, `emulator`, and `android-simulator`
-commands; no device needs to be connected. When publishing, keep `package.json`
-at the repository root and both `main.js` bundles alongside the source:
-OpenChamber does not build them at install time.
+Tests use stub tools and do not require a connected device. When publishing,
+keep `package.json` at the repository root and both `main.js` bundles alongside
+the source; OpenChamber does not build them at install time.
 
 ## License
 

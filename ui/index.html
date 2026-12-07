@@ -11,7 +11,6 @@
     .dock { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding: 6px 8px; border-bottom: 1px solid var(--oc-border); }
     select, button { color: var(--oc-fg); font: inherit; }
     select { flex: 0 1 190px; min-width: 100px; max-width: 190px; height: 30px; padding: 0 6px; border: 1px solid var(--oc-border); border-radius: var(--oc-radius, 6px); background: var(--oc-elevated, var(--oc-bg)); }
-    #quality { flex: none; min-width: 0; width: 62px; }
     button { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; flex: none; padding: 0; border: 0; border-radius: var(--oc-radius, 6px); background: transparent; cursor: pointer; }
     button:hover:not(:disabled) { background: var(--oc-hover); }
     [hidden] { display: none !important; }
@@ -22,6 +21,14 @@
     #simulator-stop, #avd-power[data-action="stop"] { color: var(--oc-error-text, #d12638); }
     .group { display: inline-flex; align-items: center; gap: 2px; flex: none; }
     .separator { width: 1px; height: 18px; margin: 0 2px; flex: none; background: var(--oc-border); }
+    .dpad { position: relative; flex: none; }
+    .dpad > button { display: flex; }
+    .dpad-buttons { display: inline-flex; align-items: center; gap: 2px; }
+    #gesture-mode[aria-pressed="true"], #freeze[data-frozen], #dpad-toggle[aria-expanded="true"] {
+      color: var(--oc-primary); background: var(--oc-hover);
+    }
+    #record[data-active="true"] { color: var(--oc-error-text, #d12638); }
+    #record[data-waiting="true"] { width: auto; gap: 4px; padding: 0 6px; }
     .status { display: flex; align-items: center; gap: 6px; flex: 1 1 auto; justify-content: flex-end; min-width: 0; color: var(--oc-muted); font-size: 11px; overflow-wrap: anywhere; }
     .status::before { content: ""; flex: none; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
     .status[data-status="live"] { color: var(--oc-success-text, var(--oc-fg)); }
@@ -42,10 +49,10 @@
     <select id="device" aria-label="Android device"><option value="">Select a device</option></select>
     <button id="refresh" type="button" aria-label="Refresh devices" title="Refresh devices"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20 11a8 8 0 1 1-2.3-5.6L20 8" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M20 4v4h-4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
     <button id="avd-power" type="button" hidden aria-label="Start emulator" title="Start emulator"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3v9M7 5.5a8 8 0 1 0 10 0" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
-    <select id="quality" aria-label="Mirror scale" aria-describedby="quality-description" title="Mirror scale applies to video and snapshots on Start or Restart."><option value="1">1:1</option><option value="2">1:2</option><option value="3">1:3</option></select>
     <div id="mirror-controls" class="group" role="group" aria-label="Mirror controls" hidden>
       <span class="separator" aria-hidden="true"></span>
-      <button id="start" type="button" aria-label="Start mirroring" aria-describedby="start-description" title="Start mirroring"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m7 4 13 8-13 8V4Z"/></svg></button>
+      <button id="start" type="button" aria-label="Start mirroring" aria-describedby="start-description" title="Start mirroring"><svg data-start-icon width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m7 4 13 8-13 8V4Z"/></svg><svg data-restart-icon width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true" hidden><path d="M4 11a8 8 0 1 0 2.3-5.6L4 8M4 4v4h4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="m10 9 5 3-5 3V9Z" fill="currentColor"/></svg></button>
+      <button id="freeze" type="button" aria-label="Freeze mirror" title="Freeze mirror"><svg data-freeze-icon width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M8 5v14M16 5v14" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg><svg data-resume-icon width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" hidden><path d="m7 4 13 8-13 8V4Z"/></svg></button>
       <button id="stop" type="button" aria-label="Stop mirroring" title="Stop mirroring"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5.5" y="5.5" width="13" height="13" rx="1"/></svg></button>
     </div>
     <div id="simulator-controls" class="group" role="group" aria-label="Simulator controls" hidden>
@@ -63,12 +70,31 @@
       <button type="button" data-navigation="volume-down" aria-label="Volume down" title="Volume down"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 9h4l5-4v14l-5-4H4V9Zm12 3h5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
       <button type="button" data-navigation="volume-up" aria-label="Volume up" title="Volume up"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M3 9h4l5-4v14l-5-4H3V9Zm12 3h6m-3-3v6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
     </div>
+    <span class="separator" aria-hidden="true"></span>
+    <div class="group" role="group" aria-label="Screen controls">
+      <button id="screenshot" type="button" aria-label="Save screenshot" title="Save screenshot to Downloads"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 7h4l1.5-2h5L16 7h4a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><circle cx="12" cy="13" r="3" stroke="currentColor" stroke-width="2"/></svg></button>
+      <button id="record" type="button" aria-label="Start recording" title="Start recording to ~/Downloads on the OpenChamber host. No audio; requires FFmpeg."><svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="4" fill="currentColor"/></svg><span data-cancel-recording hidden>Cancel</span></button>
+      <button type="button" data-navigation="screen-power" aria-label="Turn screen on or off" title="Turn screen on or off" hidden><svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="4" y="4" width="16" height="13" rx="2" stroke="currentColor" stroke-width="2"/><path d="M9 21h6M12 17v4M8 13l8-5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+      <button type="button" data-navigation="rotate-left" data-rotation hidden aria-label="Rotate left" aria-describedby="rotation-description" title="Rotate left. On an AVD, this locks Android orientation and turns off auto-rotate."><svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="8" y="8" width="8" height="11" rx="1" transform="rotate(-25 12 13.5)" stroke="currentColor" stroke-width="2"/><path d="M5 8V4m0 0h4M5 4a10 10 0 0 1 14 2" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      <button type="button" data-navigation="rotate-right" data-rotation hidden aria-label="Rotate right" aria-describedby="rotation-description" title="Rotate right. On an AVD, this locks Android orientation and turns off auto-rotate."><svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="8" y="8" width="8" height="11" rx="1" transform="rotate(25 12 13.5)" stroke="currentColor" stroke-width="2"/><path d="M19 8V4m0 0h-4m4 0A10 10 0 0 0 5 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    </div>
+    <button id="gesture-mode" type="button" disabled aria-label="Live drag" aria-pressed="false" title="Off: taps and swipes are sent on release. On: live drag when supported; otherwise sent on release."><svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M8 12V5a2 2 0 0 1 4 0v5h3a4 4 0 0 1 4 4v2a5 5 0 0 1-5 5h-2a5 5 0 0 1-4-2l-3-4a2 2 0 0 1 3-3Z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M15 4h3m-1.5-1.5v3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>
+    <div class="dpad">
+      <button id="dpad-toggle" type="button" disabled aria-expanded="false" aria-controls="dpad-buttons" aria-label="Directional controls" title="Directional controls"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M9 3h6v6h6v6h-6v6H9v-6H3V9h6V3Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg></button>
+      <div id="dpad-buttons" class="dpad-buttons" role="group" aria-label="Directional controls" hidden>
+        <button type="button" data-navigation="dpad-left" aria-label="D-pad left" title="D-pad left">←</button>
+        <button type="button" data-navigation="dpad-up" aria-label="D-pad up" title="D-pad up">↑</button>
+        <button type="button" data-navigation="dpad-center" aria-label="D-pad OK" title="D-pad OK">OK</button>
+        <button type="button" data-navigation="dpad-down" aria-label="D-pad down" title="D-pad down">↓</button>
+        <button type="button" data-navigation="dpad-right" aria-label="D-pad right" title="D-pad right">→</button>
+      </div>
+    </div>
     <div id="status" class="status" role="status" aria-live="polite">Loading devices</div>
     <p id="agent-hint" class="agent-hint" role="status"></p>
-    <span id="quality-description" class="visually-hidden">Mirror scale applies to video and snapshots on Start or Restart.</span>
     <span id="start-description" class="visually-hidden"></span>
-    <p id="quality-hint" class="agent-hint" role="status"></p>
+    <span id="rotation-description" class="visually-hidden">On an AVD, this locks Android orientation and turns off auto-rotate.</span>
     <p id="message" class="message" role="status"></p>
+    <p id="screenshot-result" class="message" role="status"></p>
     <p id="avd-status" class="agent-hint" role="status" aria-live="polite"></p>
   </main>
   <script src="./main.js"></script>

@@ -121,7 +121,12 @@ if (args[0] === "devices") {
   console.log("List of devices attached\\none device model:Test_Phone transport_id:7");
   console.log("emulator-5556 offline transport_id:39");
   if (has("avd")) console.log("emulator-5558 device model:Fixture_Phone transport_id:" + (has("avd-replacement") ? "52" : "51"));
-  if (has("online")) console.log("emulator-5554 device model:Compose_Preview_Simulator device:simulator transport_id:" + (has("replacement") ? "42" : has("reuse") ? "39" : "41"));
+  if (has("online")) console.log("emulator-5554 device " + (has("future-product") ? "product:simulator_future model:Future_Model" : "product:simulator_phone model:Compose_Preview_Simulator") +
+    " device:simulator transport_id:" + (has("replacement") ? "42" : has("reuse") ? "39" : "41"));
+}
+else if (args.join(" ") === "-t 41 shell input motionevent") {
+  console.error("input motionevent is not supported");
+  process.exit(127);
 }
 else if (args.includes("getprop")) console.log("Fixture_API_35");
 else if (args.includes("get-current-user")) console.log("0");
@@ -179,7 +184,8 @@ const timer = setInterval(() => {
   clearInterval(timer);
   const consolePort = has("collision") ? 5556 : 5554;
   if (!has("collision")) fs.writeFileSync(log + ".online", "");
-  const device = { event: "device", serial: "emulator-" + consolePort, consolePort, adbPort: consolePort + 1 };
+  const device = { event: "device", serial: "emulator-" + consolePort, consolePort, adbPort: consolePort + 1,
+    formFactor: "phone" };
   const installed = has("install-fail") ? { event: "installFailed", apk: "/sensitive", error: "raw-error" } :
     { event: "installed", package: has("wrong-package") ? "com.example;invalid" : "com.example.demo" };
   if (!has("hold-install")) console.log(JSON.stringify(device) + "\\n" + JSON.stringify(installed));
@@ -232,8 +238,9 @@ afterAll(async () => {
 });
 
 test("plugin and service share screenshot, taps and per-chat access wire protocol", async () => {
-  expect((await request("/select", "POST", { serial: "one", sessionID })).status).toBe(200);
-  const frame = await request("/surface/frame?after=0&wait=2000");
+  const idleFrame = await clearFrame(0);
+  expect((await request("/select", "POST", { serial: "one", transportID: "7", sessionID })).status).toBe(200);
+  const frame = await request(`/surface/frame?after=${idleFrame}&wait=2000`);
   expect(frame.status).toBe(200);
   expect(frame.headers.get("content-type")).toBe("image/png");
   expect(Buffer.from(await frame.arrayBuffer()).toString("base64")).toBe(png);
@@ -254,7 +261,7 @@ test("plugin and service share screenshot, taps and per-chat access wire protoco
   expect(readFileSync(join(dir, "log"), "utf8")).toContain('["-t","7","shell","input","tap","360","640"]');
   expect(readFileSync(join(dir, "log"), "utf8")).toContain('["-t","7","shell","input","tap","120","230"]');
 
-  expect((await request("/select", "POST", { serial: "one", sessionID: otherSessionID })).status).toBe(200);
+  expect((await request("/select", "POST", { serial: "one", transportID: "7", sessionID: otherSessionID })).status).toBe(200);
   await liveFrame();
   const nextAccess = await (await request(`/agent-access?sessionID=${otherSessionID}`)).json();
   expect(nextAccess.enabled).toBe(true);
@@ -298,7 +305,7 @@ test("verified descendants share a child owner's mirror but not observations, hu
   const run = (calls) => pluginRun("calls", owner, sibling, dir, { sessions, calls });
   const disabled = { error: expect.stringContaining("Start or restart the device display") };
   const readFirst = { error: expect.stringContaining("Read the device screen before sending input") };
-  expect((await request("/select", "POST", { serial: "one", sessionID: owner })).status).toBe(200);
+  expect((await request("/select", "POST", { serial: "one", transportID: "7", sessionID: owner })).status).toBe(200);
   await liveFrame();
   const { target } = await access(owner);
   const back = { target };
@@ -339,7 +346,7 @@ test("verified descendants share a child owner's mirror but not observations, hu
   expect((await request("/surface/control", "POST", { controller: "none" })).status).toBe(200);
   expect(await run([["back", back, nested]])).toEqual([JSON.stringify({ ok: true })]);
 
-  expect((await request("/select", "POST", { serial: "one", sessionID: owner })).status).toBe(200);
+  expect((await request("/select", "POST", { serial: "one", transportID: "7", sessionID: owner })).status).toBe(200);
   await liveFrame();
   const newTarget = (await access(owner)).target;
   expect(newTarget).not.toBe(target);
@@ -396,7 +403,7 @@ test("launch binding, mirror access, cadence and process cleanup", async () => {
   await rejectedApk("regular file");
   rmSync(apk, { recursive: true });
   writeFileSync(apk, "fake fixture");
-  expect((await request("/select", "POST", { serial: "one", sessionID })).status).toBe(200);
+  expect((await request("/select", "POST", { serial: "one", transportID: "7", sessionID })).status).toBe(200);
   await liveFrame();
   const mirrorToken = JSON.parse(readFileSync(join(home, ".openchamber-android-devices", `${sessionID}.json`), "utf8")).token;
   expect(mirrorToken).not.toBe(token);
@@ -431,8 +438,8 @@ test("launch binding, mirror access, cadence and process cleanup", async () => {
   await until(async () => (await simulator()).status === "running");
   expect(await simulator()).toEqual({ runID: pending.runID, status: "running", serial: "emulator-5554", message: null });
   expect((await (await request("/state")).json()).devices).toEqual([
-    { serial: "one", label: "Test Phone (one)" },
-    { serial: "emulator-5554", label: "Android Simulator (emulator-5554)" },
+    { serial: "one", label: "Test Phone (one)", transportID: "7" },
+    { serial: "emulator-5554", label: "Android Simulator (emulator-5554)", transportID: "41" },
   ]);
   expect(existsSync(stagedApk)).toBe(true);
   expect(log()).toContain('["-t","41","shell","pm","resolve-activity","--brief","com.example.demo"]');
@@ -504,7 +511,14 @@ test("launch binding, mirror access, cadence and process cleanup", async () => {
   expect((await access()).enabled).toBe(false);
   expect(await simulator()).toMatchObject({ status: "running" });
   expect(existsSync(marker("online"))).toBe(true);
-  expect((await request("/select", "POST", { serial: "emulator-5554", sessionID: otherSessionID })).status).toBe(200);
+  const logBeforeStaleSelection = log().length;
+  for (const transportID of [null, "42"]) {
+    expect((await request("/select", "POST", { serial: "emulator-5554", transportID, sessionID: otherSessionID })).status).toBe(409);
+  }
+  expect(log().slice(logBeforeStaleSelection)).not.toMatch(/"wm"|"screencap"|"screenrecord"/);
+  expect((await access()).enabled).toBe(false);
+  expect((await access(otherSessionID)).enabled).toBe(false);
+  expect((await request("/select", "POST", { serial: "emulator-5554", transportID: "41", sessionID: otherSessionID })).status).toBe(200);
   const remirror = await liveFrame(blank);
   expect(remirror).toBeGreaterThan(blank);
   expect(await access()).toMatchObject({ enabled: true });
@@ -527,9 +541,9 @@ test("launch binding, mirror access, cadence and process cleanup", async () => {
   expect(lost).toBe(lastGood + 1);
   expect((await request("/navigation", "POST", { serial: "emulator-5554", action: "back" })).status).toBe(409);
   expect((await access()).enabled).toBe(false);
-  expect((await request("/select", "POST", { serial: "emulator-5554" })).status).toBe(409);
+  expect((await request("/select", "POST", { serial: "emulator-5554", transportID: "41" })).status).toBe(409);
   rmSync(marker("replacement"));
-  expect((await request("/select", "POST", { serial: "emulator-5554" })).status).toBe(200);
+  expect((await request("/select", "POST", { serial: "emulator-5554", transportID: "41" })).status).toBe(200);
   const beforePower = await liveFrame(lost);
   expect((await request("/simulator/stop", "POST", { runID: pending.runID })).status).toBe(200);
   const poweredOff = await clearFrame(beforePower);
@@ -539,7 +553,7 @@ test("launch binding, mirror access, cadence and process cleanup", async () => {
   expect((await request("/simulator/stop", "POST", { runID: pending.runID })).status).toBe(409);
   expect(readFileSync(marker("stopped"), "utf8")).toBe("EOF\n");
   expect(() => process.kill(started.pid, 0)).toThrow();
-  expect(log()).not.toMatch(/"-s","emulator-|"-t","(?:39|42)"|kill-server|motionevent/);
+  expect(log()).not.toMatch(/"-s","emulator-|"-t","(?:39|42)"|kill-server|"motionevent"/);
   expect((await launch()).status).toBe(401);
 }, 20_000);
 
@@ -643,17 +657,20 @@ test("rejects reused offline identities and cleans up on mirror takeover and ser
   expect(stopped()).toBe(++exits);
   expect((await bind()).status).toBe(200);
 
+  const futureSimulatorOffset = log().length;
   writeFileSync(marker("nested-launcher"), "");
+  writeFileSync(marker("future-product"), "");
   await start();
   await until(async () => (await simulator()).status === "running");
-  expect(log()).toContain(`["-t","41","shell","am","start","-n","'com.example.demo/.Outer$Launcher'"]`);
+  expect(log().slice(futureSimulatorOffset)).toContain(`["-t","41","shell","am","start","-n","'com.example.demo/.Outer$Launcher'"]`);
   rmSync(marker("nested-launcher"));
   const owned = await simulator();
-  expect((await request("/select", "POST", { serial: "one", sessionID: otherSessionID })).status).toBe(200);
+  expect((await request("/select", "POST", { serial: "one", transportID: "7", sessionID: otherSessionID })).status).toBe(200);
   await liveFrame();
   const ordinary = await access(otherSessionID);
   expect(ordinary).toMatchObject({ enabled: true, serial: "one" });
   expect((await request("/simulator/stop", "POST", { runID: owned.runID })).status).toBe(200);
+  rmSync(marker("future-product"));
   const stillVisible = await request("/surface/frame");
   expect(Buffer.from(await stillVisible.arrayBuffer()).toString("base64")).toBe(png);
   expect(await access(otherSessionID)).toEqual(ordinary);
@@ -667,7 +684,7 @@ test("rejects reused offline identities and cleans up on mirror takeover and ser
     await start();
     const started = await until(() => existsSync(marker("started")) && JSON.parse(readFileSync(marker("started"), "utf8")));
     if (action === "select") {
-      expect((await request("/select", "POST", { serial: "one" })).status).toBe(200);
+      expect((await request("/select", "POST", { serial: "one", transportID: "7" })).status).toBe(200);
       rmSync(marker("hold"));
       await until(async () => (await simulator()).status === "error");
       expect((await (await request("/state")).json()).selectedSerial).toBe("one");

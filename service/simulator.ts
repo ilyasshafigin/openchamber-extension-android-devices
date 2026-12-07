@@ -4,8 +4,9 @@ import { accessSync, constants, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
+import { adbInventory, childEnvironment, isStandaloneSimulator, simulatorTransport } from "./adb-inventory";
 import {
-  adbInventory, childEnvironment, confirmSimulator, isStandaloneSimulator, probeSimulator, simulatorAdb, simulatorTransport,
+  confirmSimulator, probeSimulator, simulatorAdb,
   type ActiveTarget, type Controller, type OwnedTransport,
 } from "./controller";
 import { stageApk } from "./apk";

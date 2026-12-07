@@ -2,31 +2,54 @@ import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { adbInventory, childEnvironment, isStandaloneSimulator, simulatorTransport } from "./controller";
+import { adbInventory, childEnvironment, isStandaloneSimulator, simulatorTransport } from "./adb-inventory";
+import { AvdConsole, consolePort, supportsExternalAvdStop } from "./avd-console";
+import type { MirrorTransport } from "./controller";
+import { resolveInstallTarget, validAvdName, type InstallTarget } from "./install";
 
 type Owned = { name: string; runID: string; child: ChildProcess; status: "running" | "stopping" };
-type Device = { name: string; runID: string | null; status: "idle" | "running" | "stopping"; serial: string | null };
+type Device = { name: string; runID: string | null; status: "idle" | "running" | "stopping"; serial: string | null; transportID: string | null; externalStopTransportID?: string };
+type Connected = MirrorTransport & { externalStopTransportID?: string };
+type ExternalStop = {
+  target: InstallTarget;
+  abort: AbortController;
+  deadline: number;
+  timer?: ReturnType<typeof setTimeout>;
+  console?: AvdConsole;
+  confirmationID?: string;
+};
+const CONFIRMATION_MS = 15_000;
+const PREPARE_MS = 5_000;
+const externalChanged = () => new Error("The external virtual device or confirmation changed. Refresh its status.");
 
-async function connectedAvds(names: Set<string>) {
-  const result = new Map<string, string[]>();
+async function connectedAvds(names: Set<string>, signal?: AbortSignal) {
+  const result = new Map<string, Connected[]>();
   try {
-    const records = await adbInventory();
+    const records = await adbInventory(signal);
+    const externalStop = supportsExternalAvdStop();
     const candidates = records.filter((record) =>
       /^emulator-[0-9]+$/.test(record.serial) &&
+      record.fields.filter((field) => field.startsWith("transport_id:")).length === 1 &&
       simulatorTransport(records, record.serial) === record && !isStandaloneSimulator(record.fields));
-    const found = await Promise.all(candidates.map(async ({ serial }) => {
+    const found = await Promise.all(candidates.map(async ({ serial, transportID, fields }) => {
+      if (!transportID) return null;
       try {
         const output = await new Promise<string>((resolve, reject) => {
-          execFile("adb", ["-s", serial, "emu", "avd", "name"],
-            { env: childEnvironment(), timeout: 5000, maxBuffer: 4096 },
+          execFile("adb", ["-t", transportID, "shell", "getprop", "ro.boot.qemu.avd_name"],
+            { env: childEnvironment(), timeout: 5000, maxBuffer: 4096, signal },
             (error, stdout) => error ? reject(error) : resolve(stdout));
         });
-        const match = output.match(/^([^\r\n]+)(?:\r?\nOK)?(?:\r?\n)?(?![\s\S])/);
-        return match && names.has(match[1]) ? { name: match[1], serial } : null;
+        const match = output.match(/^([^\r\n]+)(?:\r?\n)?(?![\s\S])/);
+        if (!match || !names.has(match[1])) return null;
+        const externalStopTransportID = externalStop && consolePort(serial) && validAvdName(match[1]) && transportID &&
+          records.filter((other) => other.fields.includes(`transport_id:${transportID}`)).length === 1 &&
+          !fields.some((field) => field.startsWith("usb:") || field === "model:Compose_Preview_Simulator" || field === "device:simulator")
+          ? transportID : undefined;
+        return { name: match[1], serial, transportID, externalStopTransportID };
       } catch { return null; }
     }));
     for (const item of found) {
-      if (item) result.set(item.name, [...(result.get(item.name) ?? []), item.serial]);
+      if (item) result.set(item.name, [...(result.get(item.name) ?? []), item]);
     }
   } catch { /* ADB discovery is best-effort. */ }
   return result;
@@ -37,12 +60,13 @@ export class Avds {
   private starting = new Set<string>();
   private closed = false;
   private message: string | undefined;
+  private external?: ExternalStop;
 
   constructor(private emit: () => void) {}
 
   private changed() { try { this.emit(); } catch { /* notification is best-effort */ } }
 
-  private async discover() {
+  private async discover(signal?: AbortSignal) {
     const env = childEnvironment();
     const candidates = [...new Set([
       "emulator",
@@ -52,7 +76,7 @@ export class Avds {
     for (const executable of candidates) {
       try {
         const output = await new Promise<string>((resolve, reject) => {
-          execFile(executable, ["-list-avds"], { env, timeout: 5000, maxBuffer: 1024 * 1024 }, (error, stdout) => {
+          execFile(executable, ["-list-avds"], { env, timeout: 5000, maxBuffer: 1024 * 1024, signal }, (error, stdout) => {
             if (error) reject(error); else resolve(stdout);
           });
         });
@@ -64,17 +88,21 @@ export class Avds {
     throw new Error("Android emulator executable not found. Install the Android SDK emulator or add it to PATH.");
   }
 
-  async list(): Promise<{ devices: Device[]; message?: string }> {
+  async list(signal?: AbortSignal): Promise<{ devices: Device[]; message?: string }> {
     let names: string[] = [];
     let message = this.message;
-    try { names = (await this.discover()).names; }
+    try { names = (await this.discover(signal)).names; }
     catch (error) { message = error instanceof Error ? error.message : "Could not list Android virtual devices."; }
     const all = new Set([...names, ...this.owned.keys()]);
-    const connected = await connectedAvds(all);
+    const connected = await connectedAvds(all, signal);
     return { devices: [...all].map((name) => {
       const run = this.owned.get(name);
-      const serials = connected.get(name);
-      return { name, runID: run?.runID ?? null, status: run?.status ?? "idle", serial: serials?.length === 1 ? serials[0] : null };
+      const devices = connected.get(name);
+      const device = devices?.length === 1 ? devices[0] : undefined;
+      const externalStopTransportID = !run && !this.closed && !this.starting.has(name) && device?.externalStopTransportID;
+      return { name, runID: run?.runID ?? null, status: run?.status ?? "idle", serial: device?.serial ?? null,
+        transportID: device?.transportID ?? null,
+        ...(externalStopTransportID ? { externalStopTransportID } : {}) };
     }), ...(message ? { message } : {}) };
   }
 
@@ -86,9 +114,77 @@ export class Avds {
   async ready(runID: string) {
     const run = [...this.owned.values()].find((item) => item.runID === runID && item.status === "running");
     if (!run || this.closed) return null;
-    const serials = (await connectedAvds(new Set([run.name]))).get(run.name);
-    return this.isRunning(runID, run.name) && serials?.length === 1
-      ? { name: run.name, serial: serials[0] } : null;
+    const devices = (await connectedAvds(new Set([run.name]))).get(run.name);
+    if (!this.isRunning(runID, run.name) || devices?.length !== 1) return null;
+    const { serial, transportID } = devices[0];
+    return { name: run.name, serial, transportID };
+  }
+
+  private externalAllowed(slot: ExternalStop) {
+    const name = slot.target.avd;
+    return this.external === slot && !this.closed && !slot.abort.signal.aborted && performance.now() < slot.deadline &&
+      supportsExternalAvdStop() && !this.owned.has(name) && !this.starting.has(name);
+  }
+
+  private releaseExternal(slot: ExternalStop) {
+    if (this.external === slot) this.external = undefined;
+    clearTimeout(slot.timer);
+    slot.abort.abort();
+    slot.console?.close();
+  }
+
+  private scheduleExpiry(slot: ExternalStop, ms: number) {
+    clearTimeout(slot.timer);
+    slot.deadline = performance.now() + ms;
+    slot.timer = setTimeout(() => this.releaseExternal(slot), ms);
+    slot.timer.unref();
+  }
+
+  private async verifyExternal(target: InstallTarget, signal: AbortSignal) {
+    const current = await resolveInstallTarget(target.avd, signal);
+    if (current.avd !== target.avd || current.serial !== target.serial || current.transportID !== target.transportID) {
+      throw externalChanged();
+    }
+  }
+
+  async prepareExternalStop(target: InstallTarget, signal: AbortSignal, allowed: () => boolean) {
+    const port = consolePort(target.serial);
+    if (!port || !validAvdName(target.avd) || !/^[1-9][0-9]{0,18}(?![\s\S])/.test(target.transportID) ||
+        !supportsExternalAvdStop() || !allowed() || signal.aborted) throw externalChanged();
+    if (this.external?.confirmationID && !this.external.console?.isOpen) this.releaseExternal(this.external);
+    if (this.external) throw new Error("An external virtual device stop is already pending.");
+    const slot: ExternalStop = { target, abort: new AbortController(), deadline: 0 };
+    this.external = slot;
+    this.scheduleExpiry(slot, PREPARE_MS);
+    const operationSignal = AbortSignal.any([signal, slot.abort.signal]);
+    const permitted = () => !operationSignal.aborted && allowed() && this.externalAllowed(slot);
+    try {
+      if (!permitted()) throw externalChanged();
+      slot.console = await AvdConsole.prepare(port, target.avd, operationSignal,
+        () => this.verifyExternal(target, operationSignal), permitted);
+      if (!permitted() || !slot.console.isOpen) throw externalChanged();
+      const confirmationID = slot.confirmationID = randomUUID();
+      this.scheduleExpiry(slot, CONFIRMATION_MS);
+      return { confirmationID, expiresInMs: CONFIRMATION_MS };
+    } catch (error) {
+      this.releaseExternal(slot);
+      throw error;
+    }
+  }
+
+  async stopExternal(confirmationID: string, signal: AbortSignal, allowed: () => boolean) {
+    const slot = this.external;
+    if (!slot || slot.confirmationID !== confirmationID || !slot.console) throw externalChanged();
+    slot.confirmationID = undefined; // Consume before any revalidation or write.
+    const operationSignal = AbortSignal.any([signal, slot.abort.signal]);
+    const permitted = () => !operationSignal.aborted && allowed() && this.externalAllowed(slot);
+    try {
+      if (!permitted() || !slot.console.isOpen) throw externalChanged();
+      await this.verifyExternal(slot.target, operationSignal);
+      await slot.console.kill(operationSignal, permitted);
+      this.changed();
+      return slot.target;
+    } finally { this.releaseExternal(slot); }
   }
 
   async start(name: string) {
@@ -135,6 +231,7 @@ export class Avds {
 
   async shutdown() {
     this.closed = true;
+    if (this.external) this.releaseExternal(this.external);
     const runs = [...this.owned.values()];
     await Promise.all(runs.map((run) => new Promise<void>((resolve) => {
       if (run.child.exitCode !== null || run.child.signalCode !== null) return resolve();
