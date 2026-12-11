@@ -4,11 +4,16 @@ import { applyHostReady } from '@openchamber/sdk/ui';
 type Status = 'idle' | 'starting' | 'live' | 'error';
 type Source = 'video' | 'snapshots' | null;
 type Device = { serial: string; label: string; transportID: string | null };
-type State = { devices: Device[]; selectedSerial: string | null; status: Status; message: string | null; source: Source; gestureMode: 'buffered' | 'live'; rotation?: boolean; screenPower?: boolean; frozen?: boolean; recording?: boolean; recordingMode?: 'waiting' | 'stream' | 'frames'; recordingStartID?: string };
+type State = { devices: Device[]; selectedSerial: string | null; status: Status; message: string | null; source: Source; gestureMode: 'buffered' | 'live'; rotation?: boolean; screenPower?: boolean; frozen?: boolean; recording?: boolean; recordingMode?: 'waiting' | 'stream' | 'frames' | 'simulator'; recordingStartID?: string };
 type Transition = Pick<State, 'selectedSerial' | 'status' | 'message' | 'source' | 'gestureMode' | 'rotation' | 'screenPower' | 'frozen' | 'recording' | 'recordingMode' | 'recordingStartID'>;
 type AgentAccess = { enabled: boolean; target: string | null; serial: string | null; message?: string };
-type SimulatorState = { status: 'idle' | 'starting' | 'running' | 'error' | 'stopping'; serial: string | null; runID: string | null; message: string | null };
+type FormFactor = 'phone' | 'wear' | 'tv';
+type SimulatorState = { status: 'idle' | 'starting' | 'running' | 'error' | 'stopping'; serial: string | null; runID: string | null; message: string | null; showTaps?: boolean; available?: boolean; formFactor?: FormFactor; transportID?: string };
 type Avd = { name: string; runID: string | null; status: 'idle' | 'running' | 'stopping'; serial: string | null; transportID: string | null; externalStopTransportID?: string };
+
+function recordingIsWaiting(current: Pick<State, 'recording' | 'recordingMode'>): boolean {
+  return current.recordingMode === 'waiting' || (current.recordingMode === 'simulator' && !current.recording);
+}
 
 const host = connectHost();
 const dock = document.querySelector<HTMLElement>('.dock')!;
@@ -24,6 +29,7 @@ const navigation = document.querySelectorAll<HTMLButtonElement>('[data-navigatio
 const screenPower = document.querySelector<HTMLButtonElement>('[data-navigation="screen-power"]')!;
 const dpadToggle = document.querySelector<HTMLButtonElement>('#dpad-toggle')!;
 const gestureMode = document.querySelector<HTMLButtonElement>('#gesture-mode')!;
+const showTaps = document.querySelector<HTMLButtonElement>('#show-taps')!;
 const dpadButtons = document.querySelector<HTMLElement>('#dpad-buttons')!;
 const screenshot = document.querySelector<HTMLButtonElement>('#screenshot')!;
 const freeze = document.querySelector<HTMLButtonElement>('#freeze')!;
@@ -44,6 +50,7 @@ let transitionVersion = 0;
 let recordingRequestVersion = 0;
 let recordingStartPending = false;
 let recordingCancelPending = false;
+let recordingStopPending = false;
 let localError: string | null = null;
 let lastHeight = 0;
 let sessionID: string | null = null;
@@ -57,6 +64,8 @@ let simulatorPending = false;
 let simulatorPendingMessage = '';
 let simulatorVersion = 0;
 let simulatorContextVersion = 0;
+let showTapsPending = false;
+let showTapsRequestVersion = 0;
 let refreshPending = false;
 let bindBusy = false;
 let bindRequested = false;
@@ -77,6 +86,18 @@ let autoVersion = 0;
 let autoWaiting = '';
 const avdKey = (name: string): string => `avd:${name}`;
 const deviceKey = (serial: string): string => `device:${serial}`;
+const simulatorKey = (form: FormFactor): string => `simulator:${form}`;
+const simulatorForms: { form: FormFactor; label: string }[] = [
+  { form: 'phone', label: 'Phone' }, { form: 'wear', label: 'Watch' }, { form: 'tv', label: 'TV' },
+];
+
+function selectedSimulatorForm(): FormFactor | null {
+  return simulatorForms.find(item => simulatorKey(item.form) === chosen)?.form ?? null;
+}
+
+function blankSimulatorSerial(): string | null {
+  return simulator?.formFactor && simulator.runID && simulator.serial ? simulator.serial : null;
+}
 
 function mappedAvd(serial: string): Avd | undefined {
   const matches = avds.filter(avd => avd.serial === serial);
@@ -88,6 +109,11 @@ function selectedAvd(): Avd | undefined {
 }
 
 function selectedSerial(): string | null {
+  const form = selectedSimulatorForm();
+  if (form) {
+    const serial = simulator?.formFactor === form && simulator.runID ? simulator.serial : null;
+    return serial && state.devices.some(device => device.serial === serial) ? serial : null;
+  }
   const avd = selectedAvd();
   const serial = avd ? (avd.serial && mappedAvd(avd.serial) === avd ? avd.serial : null)
     : state.devices.find(device => deviceKey(device.serial) === chosen)?.serial;
@@ -99,6 +125,11 @@ function selectedMirrorTarget(): { serial: string; transportID: string | null } 
   if (!serial) return null;
   const matches = state.devices.filter(device => device.serial === serial);
   if (matches.length !== 1) return null;
+  if (selectedSimulatorForm()) {
+    const transportID = simulator?.transportID;
+    return typeof transportID === 'string' && !!transportID && matches[0].transportID === transportID
+      ? { serial, transportID } : null;
+  }
   const avd = selectedAvd();
   if (avd) {
     const transportID = avd.transportID;
@@ -111,6 +142,7 @@ function selectedMirrorTarget(): { serial: string; transportID: string | null } 
 }
 
 function keyForSerial(serial: string): string {
+  if (serial === blankSimulatorSerial() && simulator?.formFactor) return simulatorKey(simulator.formFactor);
   const avd = mappedAvd(serial);
   return avd ? avdKey(avd.name) : deviceKey(serial);
 }
@@ -337,7 +369,11 @@ async function loadSimulator(preserveError = false): Promise<void> {
     if (response.status >= 400) throw new Error(result.message || 'Could not load simulator state.');
     if (!['idle', 'starting', 'running', 'error', 'stopping'].includes(result.status)
       || (result.serial !== null && typeof result.serial !== 'string') || (result.runID !== null && (typeof result.runID !== 'string' || !result.runID))
-      || (result.message !== null && typeof result.message !== 'string')) {
+      || (result.message !== null && typeof result.message !== 'string')
+      || (result.showTaps !== undefined && typeof result.showTaps !== 'boolean')
+      || (result.available !== undefined && typeof result.available !== 'boolean')
+      || (result.transportID !== undefined && (typeof result.transportID !== 'string' || !/^[0-9]+$/.test(result.transportID)))
+      || (result.formFactor !== undefined && !['phone', 'wear', 'tv'].includes(result.formFactor))) {
       throw new Error('Invalid simulator state.');
     }
     if (version !== simulatorVersion) return;
@@ -356,10 +392,44 @@ async function loadSimulator(preserveError = false): Promise<void> {
   }
 }
 
+async function changeShowTaps(serial: string, runID: string, enabled: boolean): Promise<void> {
+  if (showTapsPending || busy) return;
+  const version = ++showTapsRequestVersion;
+  const context = simulatorContextVersion;
+  let actionError: string | null = null;
+  showTapsPending = true;
+  localError = null;
+  // Discard a state read started before this change.
+  ++simulatorVersion;
+  render();
+  try {
+    const response = await host.serviceRequest({
+      method: 'POST', path: '/mirror/show-taps', body: JSON.stringify({ serial, enabled }),
+    });
+    const result = JSON.parse(response.body) as { ok?: boolean; message?: string };
+    if (response.status < 200 || response.status >= 300 || result.ok !== true) {
+      throw new Error(result.message || 'Could not change show taps.');
+    }
+  } catch (error) {
+    actionError = error instanceof Error ? error.message : 'Could not change show taps.';
+  } finally {
+    if (version === showTapsRequestVersion && context === simulatorContextVersion) {
+      // The POST only acknowledges the request; the simulator remains the source of truth.
+      await loadSimulator(!!simulatorError);
+      if (version === showTapsRequestVersion && context === simulatorContextVersion) {
+        if (actionError && simulator?.runID === runID && simulator.serial === serial
+          && state.status === 'live' && state.selectedSerial === serial) localError = actionError;
+        showTapsPending = false;
+        render();
+      }
+    }
+  }
+}
+
 async function changeSimulator(path: string, body: object): Promise<void> {
   if (simulatorPending) return;
   simulatorPending = true;
-  simulatorPendingMessage = 'Stopping simulator…';
+  simulatorPendingMessage = path === '/simulator/start' ? 'Starting simulator…' : 'Stopping simulator…';
   simulatorError = null;
   ++simulatorVersion;
   const actionContext = simulatorContextVersion;
@@ -375,9 +445,9 @@ async function changeSimulator(path: string, body: object): Promise<void> {
       simulatorError = error instanceof Error ? error.message : 'Could not reach the simulator service.';
     }
   } finally {
+    await loadSimulator(!!simulatorError);
     simulatorPending = false;
     simulatorPendingMessage = '';
-    void loadSimulator(!!simulatorError);
     render();
   }
 }
@@ -425,6 +495,8 @@ function setContext(nextSession: string | null, nextDirectory: string | null): b
   sessionID = nextSession;
   directory = nextDirectory;
   simulatorContextVersion++;
+  showTapsRequestVersion++;
+  showTapsPending = false;
   bindReady = false;
   bindError = null;
   simulatorError = null;
@@ -444,13 +516,20 @@ function updateHeight(): void {
 
 function render(): void {
   const previouslySelectedDevice = state.devices.find(device => deviceKey(device.serial) === chosen);
-  if (previouslySelectedDevice && mappedAvd(previouslySelectedDevice.serial)) chosen = keyForSerial(previouslySelectedDevice.serial);
+  if (previouslySelectedDevice && (mappedAvd(previouslySelectedDevice.serial) || previouslySelectedDevice.serial === blankSimulatorSerial())) chosen = keyForSerial(previouslySelectedDevice.serial);
   select.replaceChildren();
   const placeholder = document.createElement('option');
   placeholder.value = '';
-  placeholder.textContent = loaded && !state.devices.length && !avds.length ? 'No devices available' : 'Select a device';
+  placeholder.textContent = 'Select a device';
   select.append(placeholder);
+  for (const item of simulatorForms) {
+    const option = document.createElement('option');
+    option.value = simulatorKey(item.form);
+    option.textContent = `Simulator · ${item.label}`;
+    select.append(option);
+  }
   for (const avd of avds) {
+    if (avd.serial && avd.serial === blankSimulatorSerial()) continue;
     const option = document.createElement('option');
     option.value = avdKey(avd.name);
     const connected = !!avd.serial && mappedAvd(avd.serial) === avd;
@@ -458,7 +537,7 @@ function render(): void {
     select.append(option);
   }
   for (const device of state.devices) {
-    if (mappedAvd(device.serial)) continue;
+    if (mappedAvd(device.serial) || device.serial === blankSimulatorSerial()) continue;
     const option = document.createElement('option');
     option.value = deviceKey(device.serial);
     option.textContent = device.label || device.serial;
@@ -467,8 +546,9 @@ function render(): void {
   if (![...select.options].some(option => option.value === chosen)) chosen = state.selectedSerial ? keyForSerial(state.selectedSerial) : '';
   if (![...select.options].some(option => option.value === chosen)) chosen = '';
   select.value = chosen;
-  select.disabled = busy || (!state.devices.length && !avds.length);
+  select.disabled = busy;
   const selected = selectedAvd();
+  const selectedForm = selectedSimulatorForm();
   const serial = selectedSerial();
   const mirrorTarget = selectedMirrorTarget();
   const external = externalTarget(selected);
@@ -477,14 +557,35 @@ function render(): void {
   const confirmingExternalStop = !!externalStopConfirmation;
   const canStartAvd = selected?.status === 'idle' && !selected.serial;
   const canStopAvd = selected?.status === 'running' && !!selected.runID;
-  avdPower.hidden = !canStartAvd && !canStopAvd && !external;
-  avdPower.disabled = avdLoading || avdPending || !avdLoaded;
-  avdPower.dataset.action = canStopAvd || external ? 'stop' : 'start';
-  const avdAction = confirmingExternalStop ? 'Confirm power off emulator' : canStopAvd || external ? 'Power off emulator' : 'Start emulator';
-  avdPower.setAttribute('aria-label', `${avdAction}${selected ? ` (${selected.name})` : ''}`);
-  avdPower.title = `${avdAction}${selected ? ` (${selected.name})` : ''}. ${canStopAvd || external ? 'This powers off the emulator, not just mirroring.' : 'Mirroring starts automatically when Android is ready, if no other mirror is active.'}`;
+  const matchingSimulator = !!selectedForm && simulator?.formFactor === selectedForm && !!simulator.runID;
+  const simulatorCanStart = !!selectedForm && simulator?.available === true && !simulator.runID
+    && (simulator.status === 'idle' || simulator.status === 'error')
+    && (state.status === 'idle' || state.status === 'error');
+  avdPower.hidden = !selectedForm && !canStartAvd && !canStopAvd && !external;
+  avdPower.disabled = selectedForm
+    ? simulatorPending || !simulator || (matchingSimulator ? simulator.status === 'stopping' : !simulatorCanStart)
+    : avdLoading || avdPending || !avdLoaded;
+  avdPower.dataset.action = (selectedForm ? matchingSimulator : canStopAvd || external) ? 'stop' : 'start';
+  const avdAction = selectedForm ? (matchingSimulator ? 'Power off simulator' : 'Start simulator')
+    : confirmingExternalStop ? 'Confirm power off emulator' : canStopAvd || external ? 'Power off emulator' : 'Start emulator';
+  const powerName = selectedForm ? `Simulator · ${simulatorForms.find(item => item.form === selectedForm)!.label}` : selected?.name;
+  avdPower.setAttribute('aria-label', `${avdAction}${powerName ? ` (${powerName})` : ''}`);
+  const startAccessHint = sessionID
+    ? 'After mirroring starts and the first frame arrives, this chat and its child sessions get agent access where supported; otherwise mirroring is manual.'
+    : 'No chat is open. Mirroring will be manual only.';
+  avdPower.title = selectedForm
+    ? `${avdAction}. ${matchingSimulator ? 'This powers off the simulator, not just mirroring.' : simulator?.available !== true ? 'Android Simulator is not available. Install it, then refresh.' : simulator?.runID ? 'Power off the current simulator first.' : state.status === 'live' || state.status === 'starting' ? 'Stop mirroring before starting a simulator.' : `Starts a blank simulator and mirroring. ${startAccessHint}`}`
+    : `${avdAction}${selected ? ` (${selected.name})` : ''}. ${canStopAvd || external ? 'This powers off the emulator, not just mirroring.' : `Mirroring starts automatically when Android is ready, if no other mirror is active. ${startAccessHint}`}`;
   avdStatus.classList.toggle('error', !!selected && !!avdError);
-  avdStatus.textContent = selected ? (avdError || (confirmingExternalStop ? `Power off ${selected.name}? Press the power button again to confirm, or select another device to cancel.`
+  avdStatus.textContent = selectedForm ? (simulatorPending
+    || (matchingSimulator && (simulator?.status === 'starting' || simulator?.status === 'stopping')) ? ''
+    : !simulator ? 'Simulator status unavailable. Click Refresh to retry.'
+    : simulator.available !== true && !matchingSimulator ? 'Android Simulator is not available. Install it, then click Refresh.'
+    : simulator.runID && !matchingSimulator ? 'Power off the current simulator before starting another.'
+    : matchingSimulator && !serial ? 'Waiting for the simulator to connect. Click Refresh if needed.'
+    : matchingSimulator ? (sessionID && !(access?.enabled && access.serial === serial) ? 'Agent access is granted after the first frame when supported. Start or restart mirroring to grant access to this chat.' : '')
+    : state.status === 'live' || state.status === 'starting' ? 'Stop mirroring before starting a simulator.' : '')
+    : selected ? (avdError || (confirmingExternalStop ? `Power off ${selected.name}? Press the power button again to confirm, or select another device to cancel.`
     : avdPending ? 'Sending emulator request…'
     : selected.status === 'stopping' ? 'Powering off emulator…'
     : autoWaiting === selected.name ? 'Waiting for the emulator to connect. Mirroring will start automatically…'
@@ -499,6 +600,8 @@ function render(): void {
     ? 'Device connection changed or is ambiguous. Click Refresh before starting mirroring.'
     : mirrorTarget?.transportID === null
       ? 'Manual mirroring only. This device does not report an ADB transport ID.'
+      : selectedForm && ownedSimulator
+        ? sessionID ? 'Start or restart mirroring to give this chat and its child sessions agent access.' : 'No chat is open. Mirroring will be manual only.'
       : ownedSimulator
         ? 'The chat that launched this simulator and its child sessions can get agent access.'
         : !ownershipKnown
@@ -520,8 +623,8 @@ function render(): void {
   freeze.hidden = !targetControlsVisible && !activeMirror;
   stop.hidden = !targetControlsVisible || serial !== state.selectedSerial || (state.status !== 'live' && state.status !== 'starting');
   stop.disabled = busy;
-  simulatorControls.hidden = !simulator?.runID;
-  simulatorStop.hidden = !simulator?.runID;
+  simulatorControls.hidden = !simulator?.runID || !!simulator.formFactor;
+  simulatorStop.hidden = !simulator?.runID || !!simulator.formFactor;
   const powerLabel = `Power off owned simulator${simulator?.serial ? ` (${simulator.serial})` : ''}`;
   simulatorStop.setAttribute('aria-label', powerLabel);
   simulatorStop.title = `${powerLabel}. This stops the simulator, not just mirroring.`;
@@ -530,6 +633,12 @@ function render(): void {
   navigation.forEach(button => { button.disabled = busy || navigationUnavailable; });
   gestureMode.disabled = busy || navigationUnavailable;
   gestureMode.setAttribute('aria-pressed', String(state.gestureMode === 'live'));
+  const showTapsAvailable = state.status === 'live' && !!state.selectedSerial
+    && simulator?.status === 'running' && !!simulator.runID
+    && simulator.serial === state.selectedSerial && typeof simulator.showTaps === 'boolean';
+  showTaps.hidden = !showTapsAvailable;
+  showTaps.disabled = busy || !loaded || showTapsPending || simulatorPending || navigationUnavailable;
+  showTaps.setAttribute('aria-pressed', String(simulator?.showTaps === true));
   screenPower.hidden = state.status !== 'live' || state.screenPower !== true;
   dpadToggle.disabled = busy || navigationUnavailable;
   if (navigationUnavailable) {
@@ -538,19 +647,24 @@ function render(): void {
   }
   document.querySelectorAll<HTMLButtonElement>('[data-rotation]').forEach(button => { button.hidden = state.status !== 'live' || state.rotation !== true; });
   screenshot.disabled = busy || state.status !== 'live' || !state.selectedSerial || state.frozen === true;
-  freeze.disabled = busy || state.status !== 'live' || !state.selectedSerial;
+  const recordingWaiting = recordingIsWaiting(state);
+  const recordingInProgress = recordingStartPending || recordingCancelPending || recordingStopPending || recordingWaiting || !!state.recording;
+  freeze.disabled = busy || state.status !== 'live' || !state.selectedSerial || (!state.frozen && recordingInProgress);
   freeze.toggleAttribute('data-frozen', !!state.frozen);
   const freezeLabel = state.frozen ? 'Resume mirror' : 'Freeze mirror';
   freeze.setAttribute('aria-label', freezeLabel);
-  freeze.title = freezeLabel;
+  freeze.title = !state.frozen && recordingInProgress ? 'Freeze unavailable while recording.' : freezeLabel;
   freeze.querySelector('[data-freeze-icon]')!.toggleAttribute('hidden', !!state.frozen);
   freeze.querySelector('[data-resume-icon]')!.toggleAttribute('hidden', !state.frozen);
-  const recordingWaiting = state.recordingMode === 'waiting';
-  record.disabled = busy || state.status !== 'live' || !state.selectedSerial || recordingCancelPending
-    || (recordingWaiting ? !state.recordingStartID : recordingStartPending);
+  const recordingStartFrozen = !!state.frozen && !recordingWaiting && !state.recording;
+  record.disabled = busy || state.status !== 'live' || !state.selectedSerial || recordingCancelPending || recordingStopPending
+    || recordingStartFrozen || (recordingWaiting ? !state.recordingStartID : recordingStartPending);
   const recordLabel = recordingWaiting ? 'Cancel recording start' : state.recording ? 'Stop recording' : 'Start recording';
   record.setAttribute('aria-label', recordLabel);
-  record.title = `${recordLabel}. Video is saved to ~/Downloads on the OpenChamber host, without audio. Requires FFmpeg.`;
+  record.title = recordingStartFrozen ? 'Resume the mirror before starting a recording.'
+    : state.recordingMode === 'simulator'
+    ? `${recordLabel}. MP4. Requires FFmpeg with libx264.`
+    : `${recordLabel}. Video is saved to ~/Downloads on the OpenChamber host, without audio. Requires FFmpeg.`;
   record.setAttribute('aria-pressed', String(!!state.recording));
   record.dataset.active = String(!!state.recording);
   record.dataset.waiting = String(recordingWaiting);
@@ -563,8 +677,8 @@ function render(): void {
   const activeLabel = state.devices.find(device => device.serial === activeSerial)?.label;
   const activeDevice = activeLabel || activeSerial;
   const sourceText = state.source === 'video' ? 'Video' : state.source === 'snapshots' ? 'Snapshots' : null;
-  const recordingStatus = recordingWaiting ? 'Waiting for video keyframe' : state.recording
-    ? state.recordingMode === 'stream' ? 'Recording · live stream' : state.recordingMode === 'frames' ? 'Recording · frame fallback' : 'Recording'
+  const recordingStatus = recordingWaiting ? (state.recordingMode === 'simulator' ? 'Preparing Simulator recording' : 'Waiting for video keyframe') : state.recording
+    ? state.recordingMode === 'stream' ? 'Recording · live stream' : state.recordingMode === 'frames' ? 'Recording · frame fallback' : state.recordingMode === 'simulator' ? 'Recording · higher frame rate' : 'Recording'
     : recordingStartPending ? 'Preparing recording' : null;
   const displayStatus = [statusText, ...(state.status === 'live' ? [sourceText, state.frozen ? 'Frozen' : null, recordingStatus] : [])].filter(Boolean).join(' · ');
   status.textContent = activeDevice && activeSerial !== serial ? `${displayStatus} · ${activeDevice}` : displayStatus;
@@ -585,7 +699,7 @@ function render(): void {
   agentHint.textContent = accessError ? `Agent access: ${accessError}` : access?.enabled
     ? 'This chat and its child sessions have agent access. While you control the device, agents can only read.'
     : bindReady && simulator?.status === 'idle' && state.status === 'idle'
-      ? 'Ask this chat’s agent to launch a simulator.'
+      ? 'Select a simulator to start a blank device, or ask this chat’s agent to launch an APK.'
       : '';
 }
 
@@ -655,14 +769,17 @@ async function saveScreenshot(serial: string): Promise<void> {
 }
 
 async function changeRecording(serial: string, action: 'start' | 'stop' | 'cancel', startID?: string): Promise<void> {
-  if (busy || recordingCancelPending || (action === 'start' && recordingStartPending) || (action === 'cancel' && !startID)) return;
+  if (busy || recordingCancelPending || recordingStopPending || (action === 'start' && recordingStartPending) || (action === 'cancel' && !startID)) return;
   const version = ++recordingRequestVersion;
   if (action === 'start') recordingStartPending = true;
   else if (action === 'cancel') {
     recordingStartPending = false;
     recordingCancelPending = true;
   }
-  else busy = true;
+  else {
+    recordingStopPending = true;
+    busy = true;
+  }
   localError = null;
   screenshotResult.textContent = '';
   render();
@@ -685,7 +802,10 @@ async function changeRecording(serial: string, action: 'start' | 'stop' | 'cance
       if (version === recordingRequestVersion) recordingStartPending = false;
     }
     else if (action === 'cancel') recordingCancelPending = false;
-    else busy = false;
+    else {
+      recordingStopPending = false;
+      busy = false;
+    }
     render();
     if (action === 'stop' && refreshPending) { refreshPending = false; void request('/state'); }
   }
@@ -700,10 +820,23 @@ simulatorStop.addEventListener('click', () => {
   if (runID) void changeSimulator('/simulator/stop', { runID });
 });
 avdPower.addEventListener('click', () => {
+  const startSessionID = sessionID;
+  const form = selectedSimulatorForm();
+  if (form) {
+    if (avdPower.disabled || simulatorPending || !simulator) return;
+    if (simulator.formFactor === form && simulator.runID) {
+      void changeSimulator('/simulator/stop', { runID: simulator.runID });
+    } else if (simulator.available === true && !simulator.runID
+      && (simulator.status === 'idle' || simulator.status === 'error')
+      && (state.status === 'idle' || state.status === 'error')) {
+      void changeSimulator('/simulator/start', { formFactor: form, ...(startSessionID ? { sessionID: startSessionID } : {}) });
+    }
+    return;
+  }
   const selected = selectedAvd();
   if (!avdLoaded || avdLoading || avdPending) return;
   if (selected?.status === 'running' && selected.runID) void changeAvd('/avds/stop', { runID: selected.runID });
-  else if (selected?.status === 'idle' && !selected.serial) void changeAvd('/avds/start', { name: selected.name });
+  else if (selected?.status === 'idle' && !selected.serial) void changeAvd('/avds/start', { name: selected.name, ...(startSessionID ? { sessionID: startSessionID } : {}) });
   else {
     const target = externalTarget(selected);
     if (target) {
@@ -726,16 +859,23 @@ screenshot.addEventListener('click', () => {
   if (state.status === 'live' && state.selectedSerial && !state.frozen) void saveScreenshot(state.selectedSerial);
 });
 freeze.addEventListener('click', () => {
-  if (state.status === 'live' && state.selectedSerial) void request('/mirror/freeze', { serial: state.selectedSerial, frozen: !state.frozen });
+  if (!freeze.disabled && state.status === 'live' && state.selectedSerial) void request('/mirror/freeze', { serial: state.selectedSerial, frozen: !state.frozen });
 });
 gestureMode.addEventListener('click', () => {
   if (state.status === 'live' && state.selectedSerial && !state.frozen) {
     void request('/mirror/gesture-mode', { serial: state.selectedSerial, mode: state.gestureMode === 'live' ? 'buffered' : 'live' });
   }
 });
+showTaps.addEventListener('click', () => {
+  if (!showTaps.disabled && state.status === 'live' && state.selectedSerial && !state.frozen
+    && simulator?.status === 'running' && simulator.runID && simulator.serial === state.selectedSerial
+    && typeof simulator.showTaps === 'boolean') {
+    void changeShowTaps(state.selectedSerial, simulator.runID, !simulator.showTaps);
+  }
+});
 record.addEventListener('click', () => {
-  if (state.status === 'live' && state.selectedSerial) {
-    if (state.recordingMode === 'waiting') void changeRecording(state.selectedSerial, 'cancel', state.recordingStartID);
+  if (!record.disabled && state.status === 'live' && state.selectedSerial) {
+    if (recordingIsWaiting(state)) void changeRecording(state.selectedSerial, 'cancel', state.recordingStartID);
     else void changeRecording(state.selectedSerial, state.recording ? 'stop' : 'start');
   }
 });
@@ -760,7 +900,7 @@ host.onServiceEvent(({ topic, data }) => {
   const previous = state;
   const transitionChanged = update.selectedSerial !== previous.selectedSerial || update.status !== previous.status || update.message !== previous.message;
   if (update.selectedSerial !== previous.selectedSerial || update.status !== previous.status
-    || (previous.recordingMode === 'waiting' && update.recordingMode === 'waiting'
+    || (recordingIsWaiting(previous) && recordingIsWaiting(update)
       && !!previous.recordingStartID && !!update.recordingStartID && update.recordingStartID !== previous.recordingStartID)) {
     recordingRequestVersion++;
     recordingStartPending = false;

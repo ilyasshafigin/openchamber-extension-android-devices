@@ -6,6 +6,7 @@ import { adbInventory, childEnvironment, isStandaloneSimulator, parseMirrorDevic
 import { AnnexBJoiner } from "./h264";
 import { elementPoint, simulatorLayout } from "./layout";
 import { startH264Recording, startMirrorRecording, type H264RecordingJob, type RecordingJob, type RecordingResult } from "./recording";
+import type { SimulatorRecording } from "./simulator-recording";
 
 const MAX_FRAME = 8_000_000;
 const MAX_SCREENSHOT = 64_000_000;
@@ -45,7 +46,7 @@ export type State = {
   screenPower?: boolean;
   frozen?: boolean;
   recording?: boolean;
-  recordingMode?: "waiting" | "stream" | "frames";
+  recordingMode?: "waiting" | "stream" | "frames" | "simulator";
   recordingStartID?: string;
 };
 type Frame = { data: Buffer; mime: "image/jpeg" | "image/png"; seq: number; width: number; height: number };
@@ -68,10 +69,12 @@ const arrowKeys = new Map([
 type Navigation = "back" | "home" | "recents" | "volume-down" | "volume-up" | "screen-power" |
   "rotate-left" | "rotate-right" | keyof typeof dpadKeys;
 type DockFrame = { viewer: string; seq: number };
-type Recording = ({ mode: "frames"; job: RecordingJob } | { mode: "stream"; job: H264RecordingJob; detach: () => void }) & {
+type Recording = ({ mode: "frames"; job: RecordingJob } | { mode: "stream"; job: H264RecordingJob; detach: () => void } |
+  { mode: "simulator"; job: SimulatorRecording }) & {
   finish?: Promise<RecordingResult>;
   manual?: boolean;
 };
+type NativeRecorder = (active: ActiveTarget, current: () => boolean) => SimulatorRecording | undefined;
 type RecordingStart = {
   id: string;
   active: ActiveTarget;
@@ -82,6 +85,7 @@ type RecordingStart = {
   permitted: () => boolean;
   signal: AbortSignal;
   abort: AbortController;
+  native?: NativeRecorder;
   candidate?: Recording;
   capture?: AnnexBJoiner;
   dispose: () => void;
@@ -248,6 +252,7 @@ export class Controller {
   private recordingStart?: RecordingStart;
   private recording: Recording | null = null;
   private recordingCleanup = new Set<Promise<RecordingResult>>();
+  private nativeRecordingCleanup?: { active: ActiveTarget; done: Promise<RecordingResult> };
 
   constructor(
     private emit: (value: Omit<State, "devices">) => void,
@@ -428,8 +433,7 @@ export class Controller {
   }
 
   private loseOwnedMirror() {
-    this.onTargetLost(true);
-    this.clear(false);
+    this.clear(false, true);
     this.state.selectedSerial = null;
     this.transition("error", "The simulator ADB transport changed or disconnected.");
   }
@@ -645,6 +649,14 @@ export class Controller {
       (this.state.frozen ? allowHeld && context.seq === this.frame?.seq : this.frames.has(context.seq));
   }
 
+  ownedDockFrame(pinned: OwnedTransport, context: DockFrame) {
+    const { target, controlRevision, streamEpoch, mirrorIntent } = this;
+    const current = () => this.owned === pinned && this.ownedMirror === pinned && !pinned.signal.aborted &&
+      this.target === target && this.selectedTransport === pinned.transportID && this.controlRevision === controlRevision &&
+      this.streamEpoch === streamEpoch && this.mirrorIntent === mirrorIntent && this.dockFrame(pinned.serial, context);
+    return current() ? current : null;
+  }
+
   setGestureMode(serial: string, mode: GestureMode, context: DockFrame) {
     if (!this.dockFrame(serial, context)) return false;
     if (this.state.gestureMode === mode) return true;
@@ -657,6 +669,7 @@ export class Controller {
 
   freeze(serial: string, frozen: boolean, context: DockFrame) {
     if (!this.dockFrame(serial, context, !frozen)) return false;
+    if (frozen && (this.recordingStart || this.recording || this.drainingNative(this.activeTarget()))) return false;
     if (!!this.state.frozen === frozen) return true;
     this.state.frozen = frozen;
     if (frozen) {
@@ -698,6 +711,12 @@ export class Controller {
     if (!candidate) return;
     if (candidate.mode === "stream") candidate.detach();
     const cleanup = candidate.job.cancel().catch(() => recordingFailed);
+    if (candidate.mode === "simulator") {
+      this.nativeRecordingCleanup = { active: start.active, done: cleanup };
+      void cleanup.then(() => {
+        if (this.nativeRecordingCleanup?.done === cleanup) this.nativeRecordingCleanup = undefined;
+      });
+    }
     this.recordingCleanup.add(cleanup);
     void cleanup.then(() => this.recordingCleanup.delete(cleanup));
   }
@@ -720,6 +739,7 @@ export class Controller {
       active?.target === start.active.target && active.serial === start.active.serial &&
       active.transportID === start.active.transportID && this.generation === start.generation &&
       this.streamEpoch === start.epoch && this.controlRevision === start.revision &&
+      (!start.native || (!!this.ownedMirror && this.dockFrame(active.serial, start.context))) &&
       (this.controllerViewer === null || this.controllerViewer === start.context.viewer);
   }
 
@@ -780,6 +800,19 @@ export class Controller {
     if (capture) start.capture = capture;
     try {
       if (!await this.verifyTransport(start.active) || !this.recordingStartCurrent(start)) return recordingUnavailable;
+      if (start.native) {
+        const job = start.native(start.active, () => this.recordingStartCurrent(start));
+        if (!job) return recordingUnavailable;
+        start.candidate = { mode: "simulator", job };
+        this.state.recordingMode = "simulator";
+        this.state.recordingStartID = start.id;
+        this.transition(this.state.status, this.state.message);
+        const result = await job.ready;
+        if (!this.recordingStartCurrent(start)) return recordingUnavailable;
+        if ("message" in result) return result;
+        if (!await this.verifyTransport(start.active) || !this.recordingStartCurrent(start)) return recordingUnavailable;
+        return { acknowledge: () => this.acknowledgeRecording(start) };
+      }
       if (capture?.available && capture === this.originalCapture) {
         const joining = this.waitForOriginal(start, capture);
         this.state.recordingMode = "waiting";
@@ -838,6 +871,8 @@ export class Controller {
         recording.detach();
         this.transition(this.state.status, "path" in result ? `Recording saved: ${result.path}` :
           "Could not save the original Android video.");
+      } else if (recording.mode === "simulator" && wasActive) {
+        this.transition(this.state.status, "path" in result ? `Recording saved: ${result.path}` : result.message);
       } else if (wasActive) {
         this.transition(this.state.status, "message" in result
           ? "Could not save the recording. Check FFmpeg with libx264 and access to Downloads."
@@ -845,16 +880,24 @@ export class Controller {
       }
     };
     void recording.job.done.then(settled, () => settled(recordingFailed));
+    if (recording.mode === "simulator") recording.job.acknowledge();
     return { status: 200 };
   }
 
-  beginRecording(serial: string, context: DockFrame, signal: AbortSignal, permitted: () => boolean) {
+  private drainingNative(active: ActiveTarget | null) {
+    const draining = this.nativeRecordingCleanup?.active;
+    return !!active && draining?.serial === active.serial && draining.transportID === active.transportID;
+  }
+
+  beginRecording(serial: string, context: DockFrame, signal: AbortSignal, permitted: () => boolean, native?: NativeRecorder) {
     const active = this.activeTarget();
-    if (!active || !permitted() || signal.aborted || this.recording || this.recordingStart ||
-        !this.dockFrame(serial, context, true)) return recordingUnavailable;
+    if (!active || !permitted() || signal.aborted || !this.dockFrame(serial, context, true)) return recordingUnavailable;
+    if (this.state.frozen) return { status: 409, message: "Resume the mirror before recording." };
+    if (this.recording || this.recordingStart || this.drainingNative(active) ||
+        (native && !this.ownedMirror)) return recordingUnavailable;
     const canceled = () => this.cancelRecordingStart(start, true);
     const start: RecordingStart = {
-      id: randomUUID(), active, context, signal, permitted, abort: new AbortController(),
+      id: randomUUID(), active, context, signal, permitted, abort: new AbortController(), native,
       revision: this.controlRevision, generation: this.generation, epoch: this.streamEpoch,
       dispose: () => signal.removeEventListener("abort", canceled),
     };
@@ -1026,7 +1069,7 @@ export class Controller {
       if (serial && transportID && !this.ownedMirror) {
         this.verifyRecords({ serial, transportID }, records, generation);
       } else if (this.state.selectedSerial && !this.state.devices.some((d) => d.serial === this.state.selectedSerial)) {
-        this.clear(!this.ownedMirror);
+        this.clear(!this.ownedMirror, !!this.ownedMirror);
         this.state.selectedSerial = null;
         this.transition("error", "The device is disconnected or not authorized.");
       } else if (this.ownedMirror) {
@@ -1037,7 +1080,7 @@ export class Controller {
     } catch {
       this.state.devices = [];
       if (generation === this.generation) {
-        this.clear();
+        this.clear(!this.ownedMirror, !!this.ownedMirror);
         this.state.selectedSerial = null;
         this.transition("error", "Could not list ADB devices.");
       }
@@ -1626,11 +1669,11 @@ export class Controller {
   }
 }
 
-export function simulatorAdb(pinned: MirrorTransport, args: string[], signal?: AbortSignal) {
+export function simulatorAdb(pinned: MirrorTransport, args: string[], signal?: AbortSignal, maxBuffer = MAX_FRAME) {
   signal?.throwIfAborted();
   return new Promise<Buffer>((resolve, reject) => {
     execFile("adb", ["-t", pinned.transportID, ...args],
-      { timeout: 5000, maxBuffer: MAX_FRAME, encoding: "buffer", env: childEnvironment(), signal },
+      { timeout: 5000, maxBuffer, encoding: "buffer", env: childEnvironment(), signal },
       (error, output) => error ? reject(error) : resolve(output));
   });
 }

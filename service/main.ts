@@ -35,6 +35,7 @@ function emitAccessChanged(sessionID: string) {
 const controller = new Controller((state) => {
   void Promise.resolve().then(() => host.emit("android-devices-status", state)).catch(() => {});
 }, (transportChanged) => {
+  if (transportChanged) simulator.bindingLost(controller.state.selectedSerial);
   const sessionID = grants.clear() ?? failedAccess?.sessionID;
   failedAccess = undefined;
   if (sessionID && (transportChanged || controller.owns(controller.state.selectedSerial ?? ""))) emitAccessChanged(sessionID);
@@ -131,6 +132,9 @@ function canonicalDirectory(directory: unknown) {
 
 const simulatorState = () => ({
   runID: simulator.runID,
+  available: simulator.available,
+  formFactor: simulator.formFactor,
+  transportID: simulator.blankTransportID,
   ...simulator.state,
 });
 
@@ -324,7 +328,8 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
   if (action) return agent(req, res, action);
   if (req.headers.authorization !== `Bearer ${token}`) {
     return send(res, 401, url.pathname === "/agent-access" || url.pathname.startsWith("/avds") ||
-       url.pathname === "/mirror/freeze" || url.pathname === "/mirror/recording" || url.pathname === "/mirror/gesture-mode"
+       url.pathname === "/mirror/freeze" || url.pathname === "/mirror/recording" || url.pathname === "/mirror/gesture-mode" ||
+       url.pathname === "/mirror/show-taps"
       ? { message: "Unauthorized." } : { error: "unauthorized" });
   }
   if (key === "GET /avds") return send(res, 200, await avds.list());
@@ -362,13 +367,16 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
   if (key === "POST /avds/start" || key === "POST /avds/stop") {
     const value = await json(req);
     const field = key === "POST /avds/start" ? "name" : "runID";
-    if (!value || Object.keys(value).length !== 1 || typeof value[field] !== "string" || !value[field]) {
+    const sessionID = value?.sessionID;
+    if (!value || typeof value[field] !== "string" || !value[field] ||
+        Object.keys(value).some((property) => property !== field && !(field === "name" && property === "sessionID")) ||
+        (sessionID != null && !validSession(sessionID))) {
       return send(res, 400, { message: "Invalid virtual device request." });
     }
     if (shuttingDown) return send(res, 503, { message: "Android Devices is shutting down." });
     try {
       if (field === "name") {
-        const runID = await avds.start(value.name as string);
+        const runID = await avds.start(value.name as string, sessionID ?? null);
         return send(res, 200, { ok: true, runID });
       }
       avds.stop(value.runID as string);
@@ -401,6 +409,9 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
       return send(res, 503, { message: error instanceof Error ? error.message : "Virtual device screen is not ready." });
     }
     if (!ready || waitingBlocked()) return unavailable();
+    await avds.waitForLaunchReport(runID, device.name);
+    if (aborted(req, res)) return;
+    if (waitingBlocked()) return unavailable();
     return serial(async () => {
       const blocked = () => shuttingDown || aborted(req, res) || !avds.isRunning(runID, device.name) ||
         controller.mirrorRevision() !== revision || mirrorRequests > 1 || simulator.state.status === "starting" ||
@@ -412,7 +423,13 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
         try { current = simulatorTransport(await adbInventory(AbortSignal.timeout(600)), device.serial); }
         catch { return unavailable(); }
         if (blocked() || !current || current.transportID !== transportID || isStandaloneSimulator(current.fields)) return unavailable();
-        const status = await controller.select(device.serial, transportID, undefined, blocked);
+        const launchChat = avds.takeLaunchChat(runID, device);
+        const status = await controller.select(device.serial, transportID, launchChat ? (active) => {
+          if (shuttingDown || !avds.isRunning(runID, device.name) ||
+              active.serial !== device.serial || active.transportID !== transportID) return;
+          publishAccess(launchChat, active.target);
+          emitAccessChanged(launchChat);
+        } : undefined, blocked);
         if (aborted(req, res)) return;
         return status === 200 ? send(res, 200, controller.state) :
           status === 409 || status === 400 ? unavailable() : send(res, status, controller.state);
@@ -422,6 +439,26 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
   if (key === "GET /agent-access") return agentAccess(res, url);
   if (key === "GET /simulator") return send(res, 200, simulatorState());
   if (key === "POST /simulator/bind") return simulatorBind(req, res);
+  if (key === "POST /simulator/start") {
+    const value = await json(req);
+    const formFactor = value?.formFactor;
+    const sessionID = value?.sessionID;
+    if (!value || Object.keys(value).some((property) => property !== "formFactor" && property !== "sessionID") ||
+        (sessionID != null && !validSession(sessionID)) ||
+        (formFactor !== "phone" && formFactor !== "wear" && formFactor !== "tv")) {
+      return send(res, 400, { message: "Invalid Simulator form factor." });
+    }
+    const unavailable = () => shuttingDown || mirrorRequests > 0 || !!activeInstall;
+    const busy = () => send(res, 409, { message: "Wait for the current mirroring or APK operation to finish." });
+    if (aborted(req, res)) return;
+    if (unavailable()) return busy();
+    return serial(() => {
+      if (aborted(req, res)) return;
+      if (unavailable()) return busy();
+      const result = simulator.startBlank(formFactor, sessionID ?? null);
+      return send(res, result.status, result.status === 202 ? simulatorState() : { message: result.message });
+    });
+  }
   if (key === "POST /simulator/stop") {
     const value = await json(req);
     if (!value || Object.keys(value).length !== 1 || typeof value.runID !== "string" || !value.runID) {
@@ -453,9 +490,10 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
     }
     return manualMirror(async () => {
       if (aborted(req, res)) return;
-      const status = await controller.select(selected, transportID, ({ target }) => {
+      const status = await controller.select(selected, transportID, (active) => {
+        const { target } = active;
         if (controller.owns(selected)) {
-          const owner = simulator.ownerFor(selected);
+          const owner = simulator.ownerFor(active, sessionID);
           if (owner) {
             publishAccess(owner, target);
             emitAccessChanged(owner);
@@ -470,7 +508,8 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
   if (key === "POST /stop") {
     return manualMirror(() => { controller.stop(); send(res, 200, controller.state); });
   }
-  if (key === "POST /mirror/freeze" || key === "POST /mirror/recording" || key === "POST /mirror/gesture-mode") {
+  if (key === "POST /mirror/freeze" || key === "POST /mirror/recording" || key === "POST /mirror/gesture-mode" ||
+      key === "POST /mirror/show-taps") {
     const value = await json(req);
     const context = dockFrame(req);
     const target = value?.serial;
@@ -480,6 +519,15 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
     }
     const permitted = () => !shuttingDown && !aborted(req, res) && mirrorRequests === 0;
     const changed = { message: "The mirror frame, device or viewer changed." };
+    if (key === "POST /mirror/show-taps") {
+      const { enabled } = value;
+      if (typeof enabled !== "boolean") return send(res, 400, { message: "Invalid Show taps request." });
+      return serial(async () => {
+        if (aborted(req, res)) return;
+        const result = await simulator.setShowTaps(target, enabled, context, permitted);
+        if (!aborted(req, res)) return send(res, result.status, "message" in result ? { message: result.message } : { ok: true });
+      });
+    }
     if (key === "POST /mirror/gesture-mode") {
       const mode = value.mode;
       if (mode !== "buffered" && mode !== "live") return send(res, 400, { message: "Invalid gesture mode." });
@@ -505,7 +553,9 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse) {
       res.once("close", onClose);
       const signal = AbortSignal.any([cancel.signal, shutdownSignal.signal]);
       try {
-        const starting = await serial(() => controller.beginRecording(target, context, signal, permitted));
+        const starting = await serial(() => controller.beginRecording(target, context, signal, permitted,
+          simulator.canRecordNatively(controller.activeTarget())
+            ? (active, current) => simulator.beginNativeRecording(active, current) : undefined));
         const prepared = "ready" in starting ? await starting.ready : starting;
         const result = "acknowledge" in prepared ? prepared.acknowledge() : prepared;
         if (!aborted(req, res)) return send(res, result.status, "message" in result ? { message: result.message } : { ok: true });
@@ -632,9 +682,10 @@ async function shutdown() {
   shutdownSignal.abort();
   for (const binding of launchBindings.values()) binding.clear();
   launchBindings.clear();
+  const stoppingSimulator = simulator.stop();
   await activeInstall?.catch(() => {});
   await avds.shutdown();
-  await simulator.stop();
+  await stoppingSimulator;
   await controller.shutdown();
   server.close();
   process.exit(0);

@@ -3,7 +3,8 @@
 English · [Русский](README.ru.md)
 
 This extension mirrors Android screens beside the chat, starts saved Android
-Studio emulators, and can launch a ready APK in Android Simulator.
+Studio emulators and blank Android Simulator devices, and can launch a ready APK
+in Android Simulator.
 
 <img src="assets/android-devices-mirroring.png" alt="An Android emulator mirrored in the Android Devices panel" width="440">
 
@@ -37,10 +38,12 @@ Other tools are needed only for these features:
   Follow the platform-specific installation steps and check
   `android layout --help`.
 - **[Android Simulator](https://github.com/yschimke/android-simulator#install)**
-  — required only to launch APKs in the headless simulator. Install it
+  — required to start blank Android Simulator devices or launch APKs in the
+  headless simulator. Install it
   separately; the extension looks for `android-simulator` on `PATH` and in
   `~/.local/bin`. It needs an Android SDK platform; its archive distribution
-  also needs Java 21.
+  also needs Java 21. Android Simulator 0.42+ adds simulator tap visualization
+  and higher-frame-rate recording; these features are optional.
 
 ## Control a mirrored device
 
@@ -62,7 +65,9 @@ Apps that enforce their own orientation may not rotate. The screen power button
 is available for physical devices and ordinary AVDs, but not Android Simulator.
 
 **Freeze** holds the latest frame while capture continues; device input is
-unavailable until you click **Resume**. The toolbar's D-pad arrows and **OK**
+unavailable until you click **Resume**. Freeze is unavailable while a recording
+is starting, active, or stopping. If the mirror is frozen, resume it before
+starting a recording. The toolbar's D-pad arrows and **OK**
 send directional and select input; the effect depends on the app. With manual
 control enabled and the mirror focused, you can type, press **Backspace** and
 **Enter**, and paste with **⌘V / Ctrl+V**. Text is sent through
@@ -81,6 +86,11 @@ input falls back to the buffered behavior. This setting applies only to the
 current mirror. In snapshot mode, visual response depends on the snapshot rate.
 Mouse-wheel or trackpad scrolling works on physical devices and ordinary
 emulators running Android 15 or later, if the app accepts mouse scrolling.
+
+For an active mirror of an Android Simulator launched by the extension, **Show
+taps** is available when using Android Simulator 0.42 or later. It toggles the
+simulator's touch indicators; they appear in the PNG mirror and screenshots.
+This is a display setting, not an agent tool.
 
 ### Video, snapshots, and recordings
 
@@ -104,13 +114,22 @@ Recordings have no audio and are limited to 10 minutes. With a usable ADB video
 stream, recording saves the original H.264 after waiting for a keyframe; it does
 not re-encode or start a second capture. You can cancel while waiting for the
 keyframe. Otherwise, it records mirror frames with FFmpeg and requires its
-`libx264` encoder. Freeze does not pause recording of the original stream; in
-fallback recording it repeats the held frame.
+`libx264` encoder.
 If the original stream ends or restarts, its recording is finalized rather than
 attached to the replacement stream.
 Stopping or switching the mirror, or normal service shutdown, finalizes an
 active recording. Stopping the mirror also removes its latest frame from the
 panel.
+
+For an active mirror of an Android Simulator launched by the extension, the
+extension automatically uses its higher-frame-rate recorder when Android
+Simulator 0.42+ supports it. This saves an MP4 at a target of 15 FPS; the actual
+frame rate is not guaranteed. It records without audio, uses FFmpeg with
+`libx264` on the OpenChamber host, and saves to `~/Downloads`. The existing
+10-minute limit applies. Otherwise, the standard recording path is used. If a
+selected recorder cannot start, recording fails rather than switching to
+another path. Higher-frame-rate recording does not add a video stream to the
+simulator mirror.
 
 ## Start or stop an Android Studio emulator
 
@@ -118,8 +137,15 @@ Install Android Emulator through Android Studio's SDK Manager and create an
 AVD. In **Android Devices**, select it and click **Start emulator**. It starts
 without a separate window or app installation. When it connects to ADB, the
 panel opens its mirror automatically if the AVD is still selected and no other
-mirror is open. This does not give the agent screen access; if the mirror does
-not open, click **Refresh devices**, then **Start mirroring**.
+mirror is open. If you start it from a chat, that chat and its descendants get
+screen access after the first frame when the extension can verify the AVD it
+launched and its ADB connection. This automatic access is available on macOS
+and Linux with the default local ADB setup. Without an open chat, or when the
+extension cannot verify the launch and connection, the mirror remains under
+manual control. If the mirror does not open, click **Refresh devices**, then
+**Start mirroring** from the chat that should get access. Access is tied to the
+chat that pressed the power button; changing chats while the emulator starts
+does not move it.
 
 **Power off emulator** shuts down the selected AVD. For an AVD started outside
 the panel, confirm by pressing the power button again when prompted. External
@@ -129,6 +155,23 @@ display; it does not shut down the emulator. Closing the panel does not shut it
 down either. When the extension service stops, it requests shutdown of
 emulators it started. An existing extension installation may request new
 permission to run `emulator`.
+
+## Start an Android Simulator device
+
+Install Android Simulator. In the device picker, select
+**Simulator · Phone**, **Simulator · Watch**, or **Simulator · TV**, then use
+the same power button used to start or stop an Android Studio emulator. This
+starts a blank device without installing an APK and opens its mirror
+automatically. When started from a chat, that chat and its descendants get
+screen access after the first frame. Without an open chat, the mirror remains
+under manual control. Access is tied to the chat that pressed the power button;
+changing chats while the simulator starts does not move it. Only one
+extension-owned Android Simulator can run at a time; stop the current mirror
+before starting one.
+
+The TV form factor has no touch screen; use the toolbar's D-pad for directional
+input. Android Studio can deploy an app to the running device through ADB. The
+extension's APK-install tool remains limited to ordinary Android Studio AVDs.
 
 ## Launch or install an APK
 
@@ -173,9 +216,16 @@ in its descendant sessions can use the screen tools; parent and sibling chats
 cannot. Starting without an open chat leaves mirroring under manual control.
 Agent access to an ordinary connected device requires an ADB transport ID;
 devices without one remain under manual control. To give another chat access
-to a device with a transport ID, restart mirroring from that chat. For an
-Android Simulator launched by the extension, access stays with the launching
-chat and its descendants; restarting the display does not transfer it.
+to a device with a transport ID, restart mirroring from that chat.
+
+For an AVD or blank Android Simulator launched from a chat with the power
+button, access is granted to that chat and its descendants after the first
+frame, subject to the AVD verification noted above. **Start mirroring** and
+**Restart mirroring** can still grant or switch access from the chat where they
+are used. Launching a ready APK directly in Android Simulator continues to
+grant access to the launching chat and its descendants once the simulator is
+ready. External devices and mirrors started without a chat remain manual until
+mirroring is explicitly started from a chat, where agent access is supported.
 
 The agent can read the screen hierarchy, request a screenshot, tap, swipe, and
 go back. It can tap by coordinates or find an element by exact text or full

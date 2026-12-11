@@ -2,9 +2,9 @@
 import http from "node:http";
 import { realpathSync, statSync as statSync2 } from "node:fs";
 import { writeFile } from "node:fs/promises";
-import { randomUUID as randomUUID5 } from "node:crypto";
+import { randomUUID as randomUUID7 } from "node:crypto";
 import { homedir as homedir6 } from "node:os";
-import { isAbsolute as isAbsolute2, join as join7 } from "node:path";
+import { isAbsolute as isAbsolute3, join as join9 } from "node:path";
 // node_modules/@openchamber/sdk/dist/scrollbar-style.js
 var GUEST_SCROLLING_ATTRIBUTE = "data-oc-scrolling";
 var GUEST_SCROLLBAR_CSS = `
@@ -1600,6 +1600,7 @@ class Controller {
   recordingStart;
   recording = null;
   recordingCleanup = new Set;
+  nativeRecordingCleanup;
   constructor(emit, onTargetLost = () => {}) {
     this.emit = emit;
     this.onTargetLost = onTargetLost;
@@ -1783,8 +1784,7 @@ ${stderr}`;
     return false;
   }
   loseOwnedMirror() {
-    this.onTargetLost(true);
-    this.clear(false);
+    this.clear(false, true);
     this.state.selectedSerial = null;
     this.transition("error", "The simulator ADB transport changed or disconnected.");
   }
@@ -2010,6 +2010,11 @@ ${stderr}`;
   dockFrame(serial, context, allowHeld = false) {
     return !!context.viewer && (this.controllerViewer === null || this.controllerViewer === context.viewer) && !!this.target && this.state.status === "live" && this.state.selectedSerial === serial && (this.state.frozen ? allowHeld && context.seq === this.frame?.seq : this.frames.has(context.seq));
   }
+  ownedDockFrame(pinned, context) {
+    const { target, controlRevision, streamEpoch, mirrorIntent } = this;
+    const current = () => this.owned === pinned && this.ownedMirror === pinned && !pinned.signal.aborted && this.target === target && this.selectedTransport === pinned.transportID && this.controlRevision === controlRevision && this.streamEpoch === streamEpoch && this.mirrorIntent === mirrorIntent && this.dockFrame(pinned.serial, context);
+    return current() ? current : null;
+  }
   setGestureMode(serial, mode, context) {
     if (!this.dockFrame(serial, context))
       return false;
@@ -2024,6 +2029,8 @@ ${stderr}`;
   }
   freeze(serial, frozen, context) {
     if (!this.dockFrame(serial, context, !frozen))
+      return false;
+    if (frozen && (this.recordingStart || this.recording || this.drainingNative(this.activeTarget())))
       return false;
     if (!!this.state.frozen === frozen)
       return true;
@@ -2066,6 +2073,13 @@ ${stderr}`;
     if (candidate.mode === "stream")
       candidate.detach();
     const cleanup = candidate.job.cancel().catch(() => recordingFailed);
+    if (candidate.mode === "simulator") {
+      this.nativeRecordingCleanup = { active: start.active, done: cleanup };
+      cleanup.then(() => {
+        if (this.nativeRecordingCleanup?.done === cleanup)
+          this.nativeRecordingCleanup = undefined;
+      });
+    }
     this.recordingCleanup.add(cleanup);
     cleanup.then(() => this.recordingCleanup.delete(cleanup));
   }
@@ -2084,7 +2098,7 @@ ${stderr}`;
   }
   recordingStartCurrent(start) {
     const active = this.activeTarget();
-    return this.recordingStart === start && !start.signal.aborted && !start.abort.signal.aborted && start.permitted() && active?.target === start.active.target && active.serial === start.active.serial && active.transportID === start.active.transportID && this.generation === start.generation && this.streamEpoch === start.epoch && this.controlRevision === start.revision && (this.controllerViewer === null || this.controllerViewer === start.context.viewer);
+    return this.recordingStart === start && !start.signal.aborted && !start.abort.signal.aborted && start.permitted() && active?.target === start.active.target && active.serial === start.active.serial && active.transportID === start.active.transportID && this.generation === start.generation && this.streamEpoch === start.epoch && this.controlRevision === start.revision && (!start.native || !!this.ownedMirror && this.dockFrame(active.serial, start.context)) && (this.controllerViewer === null || this.controllerViewer === start.context.viewer);
   }
   recordingOptions() {
     return { directory: join2(homedir(), "Downloads"), env: childEnvironment() };
@@ -2149,6 +2163,23 @@ ${stderr}`;
     try {
       if (!await this.verifyTransport(start.active) || !this.recordingStartCurrent(start))
         return recordingUnavailable;
+      if (start.native) {
+        const job2 = start.native(start.active, () => this.recordingStartCurrent(start));
+        if (!job2)
+          return recordingUnavailable;
+        start.candidate = { mode: "simulator", job: job2 };
+        this.state.recordingMode = "simulator";
+        this.state.recordingStartID = start.id;
+        this.transition(this.state.status, this.state.message);
+        const result = await job2.ready;
+        if (!this.recordingStartCurrent(start))
+          return recordingUnavailable;
+        if ("message" in result)
+          return result;
+        if (!await this.verifyTransport(start.active) || !this.recordingStartCurrent(start))
+          return recordingUnavailable;
+        return { acknowledge: () => this.acknowledgeRecording(start) };
+      }
       if (capture?.available && capture === this.originalCapture) {
         const joining = this.waitForOriginal(start, capture);
         this.state.recordingMode = "waiting";
@@ -2208,16 +2239,28 @@ ${stderr}`;
       if (recording.mode === "stream") {
         recording.detach();
         this.transition(this.state.status, "path" in result ? `Recording saved: ${result.path}` : "Could not save the original Android video.");
+      } else if (recording.mode === "simulator" && wasActive) {
+        this.transition(this.state.status, "path" in result ? `Recording saved: ${result.path}` : result.message);
       } else if (wasActive) {
         this.transition(this.state.status, "message" in result ? "Could not save the recording. Check FFmpeg with libx264 and access to Downloads." : this.state.message);
       }
     };
     recording.job.done.then(settled, () => settled(recordingFailed));
+    if (recording.mode === "simulator")
+      recording.job.acknowledge();
     return { status: 200 };
   }
-  beginRecording(serial, context, signal, permitted) {
+  drainingNative(active) {
+    const draining = this.nativeRecordingCleanup?.active;
+    return !!active && draining?.serial === active.serial && draining.transportID === active.transportID;
+  }
+  beginRecording(serial, context, signal, permitted, native) {
     const active = this.activeTarget();
-    if (!active || !permitted() || signal.aborted || this.recording || this.recordingStart || !this.dockFrame(serial, context, true))
+    if (!active || !permitted() || signal.aborted || !this.dockFrame(serial, context, true))
+      return recordingUnavailable;
+    if (this.state.frozen)
+      return { status: 409, message: "Resume the mirror before recording." };
+    if (this.recording || this.recordingStart || this.drainingNative(active) || native && !this.ownedMirror)
       return recordingUnavailable;
     const canceled = () => this.cancelRecordingStart(start, true);
     const start = {
@@ -2227,6 +2270,7 @@ ${stderr}`;
       signal,
       permitted,
       abort: new AbortController,
+      native,
       revision: this.controlRevision,
       generation: this.generation,
       epoch: this.streamEpoch,
@@ -2441,7 +2485,7 @@ ${stderr}`;
       if (serial && transportID && !this.ownedMirror) {
         this.verifyRecords({ serial, transportID }, records, generation);
       } else if (this.state.selectedSerial && !this.state.devices.some((d) => d.serial === this.state.selectedSerial)) {
-        this.clear(!this.ownedMirror);
+        this.clear(!this.ownedMirror, !!this.ownedMirror);
         this.state.selectedSerial = null;
         this.transition("error", "The device is disconnected or not authorized.");
       } else if (this.ownedMirror) {
@@ -2453,7 +2497,7 @@ ${stderr}`;
     } catch {
       this.state.devices = [];
       if (generation === this.generation) {
-        this.clear();
+        this.clear(!this.ownedMirror, !!this.ownedMirror);
         this.state.selectedSerial = null;
         this.transition("error", "Could not list ADB devices.");
       }
@@ -3167,10 +3211,10 @@ ${stderr}`;
     return 200;
   }
 }
-function simulatorAdb(pinned, args, signal) {
+function simulatorAdb(pinned, args, signal, maxBuffer = MAX_FRAME) {
   signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
-    execFile2("adb", ["-t", pinned.transportID, ...args], { timeout: 5000, maxBuffer: MAX_FRAME, encoding: "buffer", env: childEnvironment(), signal }, (error, output) => error ? reject(error) : resolve(output));
+    execFile2("adb", ["-t", pinned.transportID, ...args], { timeout: 5000, maxBuffer, encoding: "buffer", env: childEnvironment(), signal }, (error, output) => error ? reject(error) : resolve(output));
   });
 }
 async function confirmSimulator(pinned, signal) {
@@ -3271,10 +3315,10 @@ class Grants {
 
 // service/simulator.ts
 import { spawn as spawn3 } from "node:child_process";
-import { randomUUID as randomUUID3 } from "node:crypto";
-import { accessSync, constants as constants2, statSync } from "node:fs";
+import { randomUUID as randomUUID5 } from "node:crypto";
+import { accessSync, constants as constants3, statSync } from "node:fs";
 import { homedir as homedir3 } from "node:os";
-import { delimiter, isAbsolute, join as join4 } from "node:path";
+import { delimiter, isAbsolute, join as join5 } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 
 // service/apk.ts
@@ -3373,22 +3417,345 @@ async function stageApk(root, relativeApk, signal) {
   }
 }
 
+// service/simulator-control.ts
+import { randomUUID as randomUUID3 } from "node:crypto";
+var MAX_LINE_BYTES = 1024 * 1024;
+var MAX_PENDING = 16;
+var REQUEST_TIMEOUT_MS = 2000;
+
+class SimulatorControlRejected extends Error {
+  constructor() {
+    super("Android Simulator control request failed.");
+  }
+}
+
+class SimulatorControl {
+  stdout;
+  stdin;
+  signal;
+  onClosed;
+  prefix = `android-devices-${randomUUID3()}`;
+  sequence = 0;
+  pending = new Map;
+  recordObservers = new Set;
+  line = Buffer.allocUnsafe(MAX_LINE_BYTES);
+  length = 0;
+  discard;
+  closed = false;
+  constructor(stdout, stdin, signal, discardPartialLine = false, onClosed = () => {}) {
+    this.stdout = stdout;
+    this.stdin = stdin;
+    this.signal = signal;
+    this.onClosed = onClosed;
+    this.discard = discardPartialLine;
+    stdout.on("data", this.read);
+    stdout.once("end", this.close);
+    stdout.once("close", this.close);
+    stdout.once("error", this.close);
+    stdin.once("finish", this.close);
+    stdin.once("close", this.close);
+    stdin.once("error", this.close);
+    signal.addEventListener("abort", this.close, { once: true });
+    if (signal.aborted || stdout.destroyed || stdout.readableEnded || !stdin.writable)
+      this.close();
+  }
+  get available() {
+    return !this.closed && this.stdin.writable;
+  }
+  observeScreenrecord(event, closed) {
+    const observer = { event, closed };
+    if (this.closed)
+      closed();
+    else
+      this.recordObservers.add(observer);
+    return () => {
+      this.recordObservers.delete(observer);
+    };
+  }
+  request(command, timeoutMs = REQUEST_TIMEOUT_MS) {
+    if (this.closed || !this.stdin.writable || this.stdin.writableNeedDrain || this.pending.size >= MAX_PENDING) {
+      return Promise.reject(new Error("Android Simulator control is unavailable."));
+    }
+    const id = `${this.prefix}-${++this.sequence}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error("Android Simulator control request timed out."));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      try {
+        this.stdin.write(`${JSON.stringify({ ...command, id })}
+`, (error) => {
+          if (error)
+            this.close();
+        });
+      } catch {
+        this.close();
+      }
+    });
+  }
+  close = () => {
+    if (this.closed)
+      return;
+    this.closed = true;
+    this.signal.removeEventListener("abort", this.close);
+    this.stdout.off("data", this.read);
+    this.stdout.resume();
+    for (const { reject, timer } of this.pending.values()) {
+      clearTimeout(timer);
+      reject(new Error("Android Simulator control closed."));
+    }
+    this.pending.clear();
+    for (const observer of this.recordObservers)
+      observer.closed();
+    this.recordObservers.clear();
+    this.onClosed();
+  };
+  read = (chunk) => {
+    let start = 0;
+    while (start < chunk.length) {
+      const end = chunk.indexOf(10, start);
+      const boundary = end < 0 ? chunk.length : end;
+      if (!this.discard) {
+        const bytes = boundary - start;
+        if (this.length + bytes > MAX_LINE_BYTES)
+          this.discard = true;
+        else {
+          chunk.copy(this.line, this.length, start, boundary);
+          this.length += bytes;
+        }
+      }
+      if (end < 0)
+        return;
+      if (!this.discard)
+        this.receive(this.line.toString("utf8", 0, this.length));
+      this.length = 0;
+      this.discard = false;
+      start = end + 1;
+    }
+  };
+  receive(line) {
+    let value;
+    try {
+      value = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (!value || typeof value !== "object")
+      return;
+    if ("event" in value) {
+      if (value.event === "screenrecord" && "path" in value && typeof value.path === "string" && "format" in value && value.format === "mp4" && "state" in value && (value.state === "stopped" || value.state === "failed")) {
+        const event = { path: value.path, state: value.state };
+        for (const observer of this.recordObservers)
+          observer.event(event);
+      }
+      return;
+    }
+    if (!("id" in value) || typeof value.id !== "string" || !("ok" in value) || typeof value.ok !== "boolean")
+      return;
+    const pending = this.pending.get(value.id);
+    if (!pending)
+      return;
+    this.pending.delete(value.id);
+    clearTimeout(pending.timer);
+    if (value.ok && "result" in value)
+      pending.resolve(value.result);
+    else if (!value.ok)
+      pending.reject(new SimulatorControlRejected);
+    else
+      pending.reject(new Error("Android Simulator control returned an invalid reply."));
+  }
+}
+function isScreenrecordStatus(result) {
+  return !!result && typeof result === "object" && "state" in result && (result.state === "idle" || result.state === "recording");
+}
+
+// service/simulator-recording.ts
+import { randomUUID as randomUUID4 } from "node:crypto";
+import { closeSync as closeSync2, constants as constants2, fchmodSync as fchmodSync2, fstatSync as fstatSync2, linkSync as linkSync3, lstatSync as lstatSync2, openSync as openSync2, readSync } from "node:fs";
+import { mkdir as mkdir2, mkdtemp as mkdtemp3, realpath as realpath2, rm as rm3 } from "node:fs/promises";
+import { join as join4 } from "node:path";
+var simulatorRecordingFailed = { message: "Could not save the Simulator recording. Check Simulator FFmpeg with libx264 and access to Downloads." };
+var busy = { status: 409, message: "The Simulator is already recording or could not confirm that its recorder is idle." };
+var notReady = { status: 502, ...simulatorRecordingFailed };
+var TERMINAL_GRACE_MS = 250;
+function stateIs(value, state) {
+  return !!value && typeof value === "object" && "state" in value && value.state === state;
+}
+function matches(value, state, path2) {
+  return stateIs(value, state) && !!value && typeof value === "object" && "path" in value && value.path === path2 && "format" in value && value.format === "mp4";
+}
+function publishMp4(file, destination) {
+  const fd = openSync2(file, constants2.O_RDONLY | constants2.O_NOFOLLOW | constants2.O_NONBLOCK);
+  try {
+    const stats = fstatSync2(fd);
+    const header = Buffer.alloc(16);
+    if (!stats.isFile() || stats.size < header.length || readSync(fd, header, 0, header.length, 0) !== header.length || header.toString("ascii", 4, 8) !== "ftyp" || header.readUInt32BE(0) < 16 || header.readUInt32BE(0) > stats.size)
+      throw new Error("Invalid Simulator MP4.");
+    const entry = lstatSync2(file);
+    if (!entry.isFile() || stats.ino !== entry.ino || stats.dev !== entry.dev)
+      throw new Error("Invalid Simulator MP4.");
+    fchmodSync2(fd, 384);
+    linkSync3(file, destination);
+  } finally {
+    closeSync2(fd);
+  }
+}
+function startSimulatorRecording(control, downloads, current, verifyBinding, disable) {
+  let stage;
+  let file = "";
+  let destination = "";
+  let sent = false;
+  let accepted = false;
+  let discard = false;
+  let invalid = false;
+  let settling = false;
+  let idle = false;
+  let attemptedStop = false;
+  let stopSettled = false;
+  let terminal;
+  let wakeTerminal;
+  let unsubscribe = () => {};
+  let resolveDone;
+  const done = new Promise((resolve) => {
+    resolveDone = resolve;
+  });
+  const finish = () => {
+    if (!settling) {
+      settling = true;
+      settle();
+    }
+    return done;
+  };
+  const invalidate = () => {
+    invalid = discard = true;
+    wakeTerminal?.();
+    if (sent)
+      disable();
+    finish();
+  };
+  const live = () => !invalid && control.available;
+  const verify = async () => live() && await verifyBinding() && live();
+  const waitForTerminal = () => {
+    if (terminal || discard || !live())
+      return;
+    return new Promise((resolve) => {
+      const wake = () => {
+        clearTimeout(timer);
+        wakeTerminal = undefined;
+        resolve();
+      };
+      const timer = setTimeout(wake, TERMINAL_GRACE_MS);
+      wakeTerminal = wake;
+    });
+  };
+  const ready = (async () => {
+    try {
+      if (!current() || !live())
+        return notReady;
+      await mkdir2(downloads, { recursive: true });
+      const root = await realpath2(downloads);
+      stage = await mkdtemp3(join4(root, ".android-simulator-recording-"));
+      file = join4(stage, "capture.mp4");
+      destination = join4(root, `android-recording-${randomUUID4()}.mp4`);
+      if (!current() || !await verify() || !current())
+        return notReady;
+      const status = await control.request({ cmd: "screenrecord", op: "status" });
+      if (!stateIs(status, "idle"))
+        return busy;
+      if (!current() || !live())
+        return notReady;
+      unsubscribe = control.observeScreenrecord((event) => {
+        if (!sent || terminal || event.path !== file)
+          return;
+        terminal = event.state;
+        wakeTerminal?.();
+        if (accepted)
+          finish();
+      }, invalidate);
+      if (!live())
+        return notReady;
+      sent = true;
+      const started = await control.request({ cmd: "screenrecord", op: "start", path: file, format: "mp4", fps: 15, maxSeconds: 600 }, 4000);
+      if (matches(started, "recording", file))
+        return { status: 200 };
+    } catch {}
+    if (sent)
+      disable();
+    return notReady;
+  })();
+  async function settle() {
+    let result = simulatorRecordingFailed;
+    try {
+      const started = await ready;
+      if (started.status === 200 && await verify()) {
+        if (!terminal) {
+          const status = await control.request({ cmd: "screenrecord", op: "status" });
+          idle = stateIs(status, "idle");
+          if (!terminal && matches(status, "recording", file) && live()) {
+            attemptedStop = true;
+            try {
+              const response = await control.request({ cmd: "screenrecord", op: "stop" }, 8000);
+              stopSettled = matches(response, "stopped", file);
+              if (stopSettled)
+                terminal ??= "stopped";
+            } catch (error) {
+              stopSettled = error instanceof SimulatorControlRejected;
+              if (stopSettled)
+                await waitForTerminal();
+            }
+          } else if (idle) {
+            await waitForTerminal();
+          }
+        }
+        if (terminal === "stopped" && accepted && !discard && await verify() && !discard && live()) {
+          publishMp4(file, destination);
+          result = { path: destination };
+        }
+      }
+    } catch {} finally {
+      if (sent && (!terminal && !idle || attemptedStop && !stopSettled))
+        disable();
+      unsubscribe();
+      if (stage)
+        await rm3(stage, { recursive: true, force: true }).catch(() => {});
+      resolveDone(result);
+    }
+  }
+  return {
+    ready,
+    done,
+    finish,
+    invalidate,
+    acknowledge: () => {
+      accepted = true;
+      if (terminal)
+        finish();
+    },
+    cancel: () => {
+      discard = true;
+      wakeTerminal?.();
+      return finish();
+    }
+  };
+}
+
 // service/simulator.ts
 function androidSimulator() {
-  for (const directory of [...(process.env.PATH ?? "").split(delimiter), join4(homedir3(), ".local", "bin")]) {
+  for (const directory of [...(process.env.PATH ?? "").split(delimiter), join5(homedir3(), ".local", "bin")]) {
     if (!isAbsolute(directory))
       continue;
-    const executable = join4(directory, "android-simulator");
+    const executable = join5(directory, "android-simulator");
     try {
       if (!statSync(executable).isFile())
         continue;
-      accessSync(executable, constants2.X_OK);
+      accessSync(executable, constants3.X_OK);
       return executable;
     } catch {}
   }
-  throw new Error("android-simulator CLI not found. Install android-simulator and add it to PATH.");
 }
-function readStartup(child, signal, onDevice) {
+var missingSimulator = "android-simulator CLI not found. Install android-simulator and add it to PATH.";
+function readStartup(child, signal, formFactor, onDevice) {
   return new Promise((resolve, reject) => {
     const stdout = child.stdout;
     let pending = "";
@@ -3398,11 +3765,13 @@ function readStartup(child, signal, onDevice) {
     const finish = (message) => {
       signal.removeEventListener("abort", cancel);
       stdout.off("data", data);
-      stdout.resume();
-      if (!message && serial && packageName)
-        resolve({ serial, packageName });
-      else
+      if (!message && serial && (formFactor || packageName)) {
+        stdout.pause();
+        resolve({ serial, packageName, partialLine: pending.length !== 0 });
+      } else {
+        stdout.resume();
         reject(new Error(message ?? "Android Simulator did not report a valid simulator device and installation."));
+      }
     };
     const data = (chunk) => {
       pending += chunk.toString("utf8");
@@ -3425,6 +3794,9 @@ function readStartup(child, signal, onDevice) {
           if (!("serial" in event) || !("consolePort" in event) || !("adbPort" in event) || typeof event.consolePort !== "number" || !Number.isInteger(event.consolePort) || event.consolePort <= 0 || event.consolePort >= 65535 || event.adbPort !== event.consolePort + 1 || event.serial !== `emulator-${event.consolePort}` || serial && event.serial !== serial) {
             return finish("Android Simulator did not report a valid simulator device.");
           }
+          if (formFactor && (!("formFactor" in event) || event.formFactor !== formFactor)) {
+            return finish("Android Simulator reported a different device form factor.");
+          }
           if (!serial) {
             serial = event.serial;
             try {
@@ -3433,6 +3805,8 @@ function readStartup(child, signal, onDevice) {
               return finish(error instanceof Error ? error.message : "Invalid simulator device.");
             }
           }
+        } else if (formFactor) {
+          continue;
         } else if (event.event === "installFailed") {
           return finish("Android Simulator could not install the APK.");
         } else if (event.event === "installed") {
@@ -3444,7 +3818,7 @@ function readStartup(child, signal, onDevice) {
       }
       if (pending.length > 64 * 1024)
         return finish("Android Simulator produced an oversized startup event.");
-      if (serial && packageName)
+      if (serial && (formFactor || packageName))
         finish();
     };
     if (signal.aborted)
@@ -3468,8 +3842,21 @@ class Simulator {
   get runID() {
     return this.job?.runID ?? null;
   }
-  ownerFor(serial) {
-    return this.state.status === "running" && this.job?.serial === serial ? this.job.sessionID : undefined;
+  get available() {
+    return !!androidSimulator();
+  }
+  get formFactor() {
+    return this.job?.launch.kind === "blank" ? this.job.launch.formFactor : undefined;
+  }
+  get blankTransportID() {
+    return this.job?.launch.kind === "blank" ? this.job.pinned?.transportID : undefined;
+  }
+  ownerFor(active, sessionID) {
+    const job = this.job;
+    const pinned = job?.pinned;
+    if (!job || !pinned || !this.isRunning(job, pinned) || active.serial !== pinned.serial || active.transportID !== pinned.transportID)
+      return;
+    return job.launch.kind === "apk" ? job.launch.sessionID : sessionID ?? undefined;
   }
   update(status, serial, message = null) {
     this.state = { status, serial, message };
@@ -3484,31 +3871,44 @@ class Simulator {
     return !job.serial && !job.previous.some((record) => record.serial === serial);
   }
   launch(sessionID, directory, apkPath, allowed) {
+    return this.reserve({ kind: "apk", sessionID, directory, apkPath, allowed });
+  }
+  startBlank(formFactor, sessionID = null) {
+    const executable = androidSimulator();
+    if (!executable)
+      return { status: 503, message: missingSimulator };
+    return this.reserve({ kind: "blank", formFactor, executable, sessionID });
+  }
+  reserve(launch) {
     const revision = this.controller.mirrorRevision();
     if (this.job || revision === null)
       return { status: 409, message: "Stop mirroring or power off the owned simulator before launching." };
-    const job = { runID: randomUUID3(), sessionID, cancel: new AbortController };
+    const job = { runID: randomUUID5(), launch, cancel: new AbortController };
     this.job = job;
     this.update("starting", null, "Starting the simulator…");
-    this.start(job, revision, directory, apkPath, allowed);
+    this.start(job, revision);
     return { status: 202 };
   }
-  async start(job, revision, cwd, apkPath, allowed) {
+  async start(job, revision) {
     const signal = job.cancel.signal;
+    const launch = job.launch;
     const timeout = setTimeout(() => {
       this.cleanup(job, "The simulator did not produce a first frame in time.");
     }, 240000);
     const checkMirror = () => {
       signal.throwIfAborted();
-      if (!allowed())
+      if (launch.kind === "apk" && !launch.allowed()) {
         throw new Error("The chat directory or APK authorization changed during simulator startup.");
+      }
       if (this.controller.mirrorRevision() !== revision)
         throw new Error("Mirroring changed during simulator startup.");
     };
     try {
-      const staged = await (job.staging = stageApk(cwd, apkPath, signal));
+      const staged = launch.kind === "apk" ? await (job.staging = stageApk(launch.directory, launch.apkPath, signal)) : undefined;
       checkMirror();
-      const executable = androidSimulator();
+      const executable = launch.kind === "blank" ? launch.executable : androidSimulator();
+      if (!executable)
+        throw new Error(missingSimulator);
       let previous;
       try {
         previous = await adbInventory(signal);
@@ -3517,10 +3917,26 @@ class Simulator {
       }
       checkMirror();
       job.previous = previous;
-      const child = spawn3(executable, [staged.path, "--headless", "--adb", "--control", "stdio", "--network", "offline"], { cwd, env: childEnvironment(), stdio: ["pipe", "pipe", "ignore"], detached: true });
+      const child = spawn3(executable, [
+        ...staged ? [staged.path] : [],
+        "--headless",
+        "--adb",
+        "--control",
+        "stdio",
+        "--network",
+        "offline",
+        ...launch.kind === "blank" ? ["--form-factor", launch.formFactor] : []
+      ], {
+        cwd: launch.kind === "apk" ? launch.directory : homedir3(),
+        env: childEnvironment(),
+        stdio: ["pipe", "pipe", "ignore"],
+        detached: true
+      });
       job.child = child;
       child.stdin?.on("error", () => {});
       const exited = () => {
+        job.childFailed = true;
+        job.native?.invalidate();
         this.cleanup(job, "Android Simulator exited before the simulator was stopped.");
       };
       child.on("error", exited);
@@ -3528,14 +3944,17 @@ class Simulator {
       child.stdout.on("error", exited);
       child.stdout.on("end", exited);
       child.stdout.on("close", exited);
-      const { serial, packageName } = await readStartup(child, signal, (deviceSerial) => {
+      const { serial, packageName, partialLine } = await readStartup(child, signal, launch.kind === "blank" ? launch.formFactor : undefined, (deviceSerial) => {
         checkMirror();
         if (previous.some((record) => record.serial === deviceSerial)) {
           throw new Error("The reported simulator serial was already present in ADB.");
         }
         job.serial = deviceSerial;
-        this.update("starting", deviceSerial, "Waiting for Android Simulator to install the APK…");
+        if (launch.kind === "apk")
+          this.update("starting", deviceSerial, "Waiting for Android Simulator to install the APK…");
       });
+      job.control = new SimulatorControl(child.stdout, child.stdin, signal, partialLine, () => this.disableNative(job));
+      child.stdout.resume();
       checkMirror();
       this.update("starting", serial, "Waiting for the simulator’s ADB transport…");
       let transportID;
@@ -3561,30 +3980,10 @@ class Simulator {
       const pinned = { serial, transportID, signal };
       job.pinned = pinned;
       this.update("starting", serial, "Waiting for the first simulator frame…");
-      let started;
-      try {
-        if (!await confirmSimulator(pinned, signal))
-          throw new Error;
-        checkMirror();
-        const output = await simulatorAdb(pinned, ["shell", "pm", "resolve-activity", "--brief", packageName], signal);
-        const lines = output.toString("utf8").trim().split(/\r?\n/);
-        const component = lines.length === 1 ? lines[0] : lines.length === 2 && /^priority=-?\d+(?: |$)/.test(lines[0]) ? lines[1] : undefined;
-        const activity = component?.slice(packageName.length + 1);
-        if (!component?.startsWith(`${packageName}/`) || !activity || activity.length > 512 || !/^\.?[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*(?![\s\S])/.test(activity)) {
-          throw new Error("The APK has no valid launcher activity.");
-        }
-        if (!await confirmSimulator(pinned, signal))
-          throw new Error;
-        checkMirror();
-        const argument = component.includes("$") ? `'${component}'` : component;
-        started = await simulatorAdb(pinned, ["shell", "am", "start", "-n", argument], signal);
-      } catch (error) {
-        if (error instanceof Error && error.message === "The APK has no valid launcher activity.")
-          throw error;
-        throw new Error("Could not start the APK launcher on the simulator.");
-      }
-      if (!/^Starting: Intent \{/m.test(started.toString()) || /^(?:Error|Exception)\b/m.test(started.toString())) {
-        throw new Error("Could not start the APK launcher on the simulator.");
+      if (launch.kind === "apk") {
+        if (!packageName)
+          throw new Error("Android Simulator did not report a valid installed package.");
+        await this.startLauncher(pinned, packageName, checkMirror);
       }
       while (true) {
         checkMirror();
@@ -3598,10 +3997,14 @@ class Simulator {
           continue;
         }
         checkMirror();
-        if (!this.controller.attachOwned(pinned, revision, frame.display, frame.data, (active) => this.onFirstFrame(job.sessionID, active))) {
+        if (!this.controller.attachOwned(pinned, revision, frame.display, frame.data, (active) => {
+          if (launch.sessionID && this.job === job && !job.cleanup && !signal.aborted && active.serial === pinned.serial && active.transportID === pinned.transportID) {
+            this.onFirstFrame(launch.sessionID, active);
+          }
+        }))
           throw new Error("Mirroring changed during simulator startup.");
-        }
         this.update("running", serial);
+        this.probeControls(job, pinned);
         break;
       }
     } catch (error) {
@@ -3610,6 +4013,127 @@ class Simulator {
     } finally {
       clearTimeout(timeout);
     }
+  }
+  async startLauncher(pinned, packageName, checkMirror) {
+    const { signal } = pinned;
+    let started;
+    try {
+      if (!await confirmSimulator(pinned, signal))
+        throw new Error;
+      checkMirror();
+      const output = await simulatorAdb(pinned, ["shell", "pm", "resolve-activity", "--brief", packageName], signal);
+      const lines = output.toString("utf8").trim().split(/\r?\n/);
+      const component = lines.length === 1 ? lines[0] : lines.length === 2 && /^priority=-?\d+(?: |$)/.test(lines[0]) ? lines[1] : undefined;
+      const activity = component?.slice(packageName.length + 1);
+      if (!component?.startsWith(`${packageName}/`) || !activity || activity.length > 512 || !/^\.?[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*(?![\s\S])/.test(activity)) {
+        throw new Error("The APK has no valid launcher activity.");
+      }
+      if (!await confirmSimulator(pinned, signal))
+        throw new Error;
+      checkMirror();
+      const argument = component.includes("$") ? `'${component}'` : component;
+      started = await simulatorAdb(pinned, ["shell", "am", "start", "-n", argument], signal);
+    } catch (error) {
+      if (error instanceof Error && error.message === "The APK has no valid launcher activity.")
+        throw error;
+      throw new Error("Could not start the APK launcher on the simulator.");
+    }
+    if (!/^Starting: Intent \{/m.test(started.toString()) || /^(?:Error|Exception)\b/m.test(started.toString())) {
+      throw new Error("Could not start the APK launcher on the simulator.");
+    }
+  }
+  isRunning(job, pinned) {
+    return this.job === job && !job.cleanup && !pinned.signal.aborted && !job.childFailed && job.pinned === pinned && this.state.status === "running" && this.state.serial === pinned.serial;
+  }
+  disableNative(job) {
+    job.nativeDisabled = true;
+    if (this.job !== job || !this.state.nativeRecording)
+      return;
+    delete this.state.nativeRecording;
+    this.emit();
+  }
+  bindingLost(serial) {
+    const job = this.job;
+    if (job && serial && job.pinned?.serial === serial) {
+      job.native?.invalidate();
+      this.disableNative(job);
+    }
+  }
+  canRecordNatively(active) {
+    const job = this.job;
+    const pinned = job?.pinned;
+    return !!active && !!job && !!pinned && !!job.control?.available && this.state.nativeRecording === true && active.serial === pinned.serial && active.transportID === pinned.transportID && this.isRunning(job, pinned);
+  }
+  beginNativeRecording(active, current) {
+    const job = this.job;
+    const pinned = job?.pinned;
+    const control = job?.control;
+    if (!job || !pinned || !control || job.native || !current() || !this.canRecordNatively(active))
+      return;
+    const sameRun = () => this.job === job && !job.childFailed && !pinned.signal.aborted && job.pinned === pinned;
+    const verify = async () => sameRun() && await confirmSimulator(pinned, AbortSignal.any([pinned.signal, AbortSignal.timeout(1500)])) && sameRun();
+    const native = job.native = startSimulatorRecording(control, join5(homedir3(), "Downloads"), () => current() && this.isRunning(job, pinned), verify, () => this.disableNative(job));
+    native.done.then(() => {
+      if (job.native === native)
+        job.native = undefined;
+    });
+    return native;
+  }
+  async showTapsValue(pinned) {
+    const value = (await simulatorAdb(pinned, ["shell", "settings", "get", "system", "show_touches"], pinned.signal, 1024)).toString("utf8").trim();
+    if (value === "1")
+      return true;
+    if (value === "0" || value === "null")
+      return false;
+    throw new Error("Android Simulator did not return a valid Show taps setting.");
+  }
+  async probeControls(job, pinned) {
+    try {
+      const status = await job.control?.request({ cmd: "screenrecord", op: "status" });
+      if (!isScreenrecordStatus(status) || !this.isRunning(job, pinned))
+        return;
+      job.supportsScreenrecord = true;
+      if (!await confirmSimulator(pinned, pinned.signal) || !this.isRunning(job, pinned))
+        return;
+      if (job.control?.available && !job.nativeDisabled) {
+        this.state = { ...this.state, nativeRecording: true };
+        this.emit();
+      }
+      const enabled = await this.showTapsValue(pinned);
+      if (!await confirmSimulator(pinned, pinned.signal) || !this.isRunning(job, pinned))
+        return;
+      this.state = { ...this.state, showTaps: enabled };
+      this.emit();
+    } catch {}
+  }
+  async setShowTaps(serial, enabled, context, permitted) {
+    const unavailable = { status: 409, message: "Show taps is unavailable, or the mirror frame, device or viewer changed." };
+    const job = this.job;
+    const pinned = job?.pinned;
+    if (!job || !pinned || serial !== pinned.serial || !job.supportsScreenrecord || this.state.showTaps === undefined) {
+      return unavailable;
+    }
+    const dockCurrent = this.controller.ownedDockFrame(pinned, context);
+    const current = () => permitted() && this.isRunning(job, pinned) && dockCurrent?.();
+    const verify = async () => current() && await confirmSimulator(pinned, pinned.signal) && current();
+    try {
+      if (!await verify() || !current())
+        return unavailable;
+      await simulatorAdb(pinned, ["shell", "settings", "put", "system", "show_touches", enabled ? "1" : "0"], pinned.signal, 1024);
+      if (!await verify() || !current())
+        return unavailable;
+      const confirmed = await this.showTapsValue(pinned);
+      if (!await verify() || !current())
+        return unavailable;
+      this.state = { ...this.state, showTaps: confirmed };
+      this.emit();
+      if (confirmed === enabled)
+        return { status: 200 };
+    } catch {
+      if (!current())
+        return unavailable;
+    }
+    return { status: 502, message: "Could not confirm the simulator Show taps setting." };
   }
   mirrorChanged() {
     if (this.job && this.state.status === "starting")
@@ -3634,10 +4158,16 @@ class Simulator {
     if (this.job !== job)
       return Promise.resolve();
     job.cleanup = Promise.resolve().then(async () => {
-      job.cancel.abort();
       if (job.pinned)
         this.controller.detachOwned(job.pinned);
       this.update("stopping", job.serial ?? null);
+      const native = job.native;
+      const drained = !native || await waitForRecorder(native, 12000);
+      if (!drained)
+        native?.invalidate();
+      job.cancel.abort();
+      if (native && !drained)
+        await waitForRecorder(native, 500);
       const closed = await stopProcess(job.child);
       if (closed) {
         const staged = await job.staging?.catch(() => {
@@ -3652,6 +4182,17 @@ class Simulator {
       this.update(closed && !error ? "idle" : "error", closed ? null : job.serial ?? null, closed ? error : "Could not confirm the simulator process stopped.");
     });
     return job.cleanup;
+  }
+}
+async function waitForRecorder(native, deadline) {
+  const timer = new AbortController;
+  try {
+    return await Promise.race([
+      native.done.then(() => true),
+      pause(deadline, false, { signal: timer.signal })
+    ]);
+  } finally {
+    timer.abort();
   }
 }
 async function stopProcess(child) {
@@ -3681,16 +4222,17 @@ async function stopProcess(child) {
 
 // service/avds.ts
 import { execFile as execFile4, spawn as spawn4 } from "node:child_process";
-import { randomUUID as randomUUID4 } from "node:crypto";
+import { randomUUID as randomUUID6 } from "node:crypto";
 import { homedir as homedir5 } from "node:os";
-import { join as join6 } from "node:path";
+import { join as join8 } from "node:path";
+import { setTimeout as pause2 } from "node:timers/promises";
 
 // service/avd-console.ts
-import { constants as constants3 } from "node:fs";
+import { constants as constants4 } from "node:fs";
 import { open as open3 } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { homedir as homedir4 } from "node:os";
-import { join as join5 } from "node:path";
+import { join as join6 } from "node:path";
 var MAX_RESPONSE_BYTES = 4096;
 var MAX_TOKEN_BYTES = 256;
 var unavailable = () => new Error("Could not verify the local emulator console.");
@@ -3704,7 +4246,7 @@ function consolePort(serial) {
   return port >= 5554 && port <= 5584 && port % 2 === 0 ? port : null;
 }
 async function authToken() {
-  const file = await open3(join5(homedir4(), ".emulator_console_auth_token"), constants3.O_RDONLY | constants3.O_NOFOLLOW | constants3.O_NONBLOCK);
+  const file = await open3(join6(homedir4(), ".emulator_console_auth_token"), constants4.O_RDONLY | constants4.O_NOFOLLOW | constants4.O_NONBLOCK);
   try {
     if (!(await file.stat()).isFile())
       throw unavailable();
@@ -3863,15 +4405,15 @@ async function resolveInstallTarget(avd, signal) {
   try {
     const records = await adbInventory(signal);
     const candidates = records.filter((record) => /^emulator-[0-9]+$/.test(record.serial) && simulatorTransport(records, record.serial) === record && record.fields.filter((field) => field.startsWith("transport_id:")).length === 1 && records.filter((other) => other.fields.includes(`transport_id:${record.transportID}`)).length === 1 && !isStandaloneSimulator(record.fields) && !record.fields.some((field) => field.startsWith("usb:") || field === "model:Compose_Preview_Simulator" || field === "device:simulator"));
-    const matches = [];
+    const matches2 = [];
     for (const candidate of candidates) {
       const name = singleLine(await adb(["-t", candidate.transportID, "shell", "getprop", "ro.boot.qemu.avd_name"], signal));
       if (name === avd)
-        matches.push({ avd, serial: candidate.serial, transportID: candidate.transportID });
+        matches2.push({ avd, serial: candidate.serial, transportID: candidate.transportID });
     }
-    if (matches.length !== 1)
+    if (matches2.length !== 1)
       throw new Error;
-    return matches[0];
+    return matches2[0];
   } catch {
     throw new Error("Could not identify a unique ready virtual device.");
   }
@@ -3897,9 +4439,112 @@ async function installApkOnAvd(target, apk, allowed, signal) {
   }
 }
 
+// service/avd-start-report.ts
+import { lstatSync as lstatSync3, mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir as tmpdir2 } from "node:os";
+import { isAbsolute as isAbsolute2, join as join7 } from "node:path";
+var REPORT_SECONDS = 5;
+var REPORT_DEADLINE_MS = 90000;
+var MAX_SOCKET_BYTES = 100;
+async function prepareAvdStartReport(signal) {
+  if (signal.aborted)
+    return;
+  let directory;
+  try {
+    directory = mkdtempSync(join7(tmpdir2(), "oc-a-"));
+  } catch {
+    return;
+  }
+  const path2 = join7(directory, "r");
+  const server = createServer();
+  let client;
+  let serial;
+  let closed = false;
+  let listened;
+  const listening = new Promise((resolve) => {
+    listened = resolve;
+  });
+  let settle;
+  const settled = new Promise((resolve) => {
+    settle = resolve;
+  });
+  const close = () => {
+    if (closed)
+      return;
+    closed = true;
+    signal.removeEventListener("abort", close);
+    clearTimeout(timer);
+    client?.destroy();
+    server.close();
+    try {
+      rmSync(directory, { recursive: true, force: true });
+    } catch {}
+    listened(false);
+    settle();
+  };
+  const timer = setTimeout(close, REPORT_DEADLINE_MS);
+  timer.unref();
+  signal.addEventListener("abort", close, { once: true });
+  server.on("error", close);
+  server.on("connection", (socket) => {
+    if (closed || client) {
+      socket.destroy();
+      return;
+    }
+    client = socket;
+    let text = "";
+    socket.on("error", close);
+    socket.on("close", close);
+    socket.on("data", (chunk) => {
+      if (text.length + chunk.length > 4) {
+        close();
+        return;
+      }
+      text += chunk.toString("latin1");
+    });
+    socket.once("end", () => {
+      const port = /^[0-9]{4}(?![\s\S])/.test(text) ? Number(text) : 0;
+      if (port >= 5554 && port <= 5682 && port % 2 === 0)
+        serial = `emulator-${port}`;
+      close();
+    });
+  });
+  try {
+    const mode = lstatSync3(directory).mode & 511;
+    if (mode !== 448 || !isAbsolute2(path2) || path2.includes(",") || Buffer.byteLength(path2) > MAX_SOCKET_BYTES) {
+      close();
+      return;
+    }
+    server.listen(path2, () => {
+      if (closed)
+        server.close();
+      else
+        listened(true);
+    });
+    if (!await listening || closed)
+      return;
+  } catch {
+    close();
+    return;
+  }
+  return {
+    argument: `unix:${path2},max=${REPORT_SECONDS}`,
+    get serial() {
+      return serial;
+    },
+    get available() {
+      return !closed && server.listening && !client;
+    },
+    settled,
+    close
+  };
+}
+
 // service/avds.ts
 var CONFIRMATION_MS = 15000;
 var PREPARE_MS = 5000;
+var REPORT_GRACE_MS = 400;
 var externalChanged = () => new Error("The external virtual device or confirmation changed. Refresh its status.");
 async function connectedAvds(names, signal) {
   const result = new Map;
@@ -3936,6 +4581,7 @@ class Avds {
   owned = new Map;
   starting = new Set;
   closed = false;
+  reportAbort = new AbortController;
   message;
   external;
   constructor(emit) {
@@ -3950,7 +4596,7 @@ class Avds {
     const env = childEnvironment();
     const candidates = [...new Set([
       "emulator",
-      ...[env.ANDROID_HOME, env.ANDROID_SDK_ROOT, join6(homedir5(), "Library", "Android", "sdk")].filter((root) => !!root).map((root) => join6(root, "emulator", "emulator"))
+      ...[env.ANDROID_HOME, env.ANDROID_SDK_ROOT, join8(homedir5(), "Library", "Android", "sdk")].filter((root) => !!root).map((root) => join8(root, "emulator", "emulator"))
     ])];
     for (const executable of candidates) {
       try {
@@ -4009,6 +4655,34 @@ class Avds {
     const { serial, transportID } = devices[0];
     return { name: run.name, serial, transportID };
   }
+  async waitForLaunchReport(runID, name) {
+    const run = this.owned.get(name);
+    if (!this.isRunning(runID, name) || !run?.grant || !run.report)
+      return;
+    const timer = new AbortController;
+    try {
+      await Promise.race([run.report.settled, pause2(REPORT_GRACE_MS, undefined, { signal: timer.signal })]);
+    } finally {
+      timer.abort();
+    }
+  }
+  takeLaunchChat(runID, device) {
+    if (!this.isRunning(runID, device.name))
+      return;
+    const run = this.owned.get(device.name);
+    const grant = run.grant;
+    if (!grant)
+      return;
+    delete run.grant;
+    if (run.report?.serial !== device.serial || grant.baseline.some((record) => record.serial === device.serial || record.transportID === device.transportID || record.fields.includes(`transport_id:${device.transportID}`)))
+      return;
+    return grant.sessionID;
+  }
+  closeLaunchReport(run) {
+    run.report?.close();
+    delete run.report;
+    delete run.grant;
+  }
   externalAllowed(slot) {
     const name = slot.target.avd;
     return this.external === slot && !this.closed && !slot.abort.signal.aborted && performance.now() < slot.deadline && supportsExternalAvdStop() && !this.owned.has(name) && !this.starting.has(name);
@@ -4051,7 +4725,7 @@ class Avds {
       slot.console = await AvdConsole.prepare(port, target.avd, operationSignal, () => this.verifyExternal(target, operationSignal), permitted);
       if (!permitted() || !slot.console.isOpen)
         throw externalChanged();
-      const confirmationID = slot.confirmationID = randomUUID4();
+      const confirmationID = slot.confirmationID = randomUUID6();
       this.scheduleExpiry(slot, CONFIRMATION_MS);
       return { confirmationID, expiresInMs: CONFIRMATION_MS };
     } catch (error) {
@@ -4077,22 +4751,41 @@ class Avds {
       this.releaseExternal(slot);
     }
   }
-  async start(name) {
+  async start(name, sessionID = null) {
     if (this.closed)
       throw new Error("Android Devices is shutting down.");
     if (this.starting.has(name) || this.owned.has(name))
       throw new Error("This virtual device is already running or starting in Android Devices.");
     this.starting.add(name);
+    let report;
+    let retained = false;
     try {
       const { executable, names } = await this.discover();
       if (this.closed)
         throw new Error("Android Devices is shutting down.");
       if (!names.includes(name))
         throw new Error("Virtual device not found. Refresh the list.");
-      const child = spawn4(executable, ["-avd", name, "-no-window"], { env: childEnvironment(), stdio: "ignore" });
-      const run = { name, runID: randomUUID4(), child, status: "running" };
+      let grant;
+      if (sessionID && supportsExternalAvdStop()) {
+        report = await prepareAvdStartReport(this.reportAbort.signal);
+        if (report) {
+          try {
+            const signal = AbortSignal.any([this.reportAbort.signal, AbortSignal.timeout(600)]);
+            grant = { sessionID, baseline: await adbInventory(signal) };
+          } catch {
+            report.close();
+          }
+        }
+      }
+      if (this.closed)
+        throw new Error("Android Devices is shutting down.");
+      const listener = grant && report?.available ? report : undefined;
+      const child = spawn4(executable, ["-avd", name, "-no-window", ...listener ? ["-report-console", listener.argument] : []], { env: childEnvironment(), stdio: "ignore" });
+      const run = { name, runID: randomUUID6(), child, status: "running", grant: listener ? grant : undefined, report: listener };
+      retained = !!listener;
       this.owned.set(name, run);
       child.once("exit", (code, signal) => {
+        this.closeLaunchReport(run);
         if (this.owned.get(name) !== run)
           return;
         this.owned.delete(name);
@@ -4105,6 +4798,7 @@ class Avds {
         child.once("spawn", resolve);
         child.once("error", () => reject(new Error(`Could not start emulator ${name}.`)));
       }).catch((error) => {
+        this.closeLaunchReport(run);
         if (this.owned.get(name) === run)
           this.owned.delete(name);
         this.message = error.message;
@@ -4115,6 +4809,8 @@ class Avds {
       this.changed();
       return run.runID;
     } finally {
+      if (!retained)
+        report?.close();
       this.starting.delete(name);
     }
   }
@@ -4125,13 +4821,17 @@ class Avds {
     if (!run.child.kill("SIGTERM"))
       throw new Error("Could not stop the owned emulator.");
     run.status = "stopping";
+    this.closeLaunchReport(run);
     this.changed();
   }
   async shutdown() {
     this.closed = true;
+    this.reportAbort.abort();
     if (this.external)
       this.releaseExternal(this.external);
     const runs = [...this.owned.values()];
+    for (const run of runs)
+      this.closeLaunchReport(run);
     await Promise.all(runs.map((run) => new Promise((resolve) => {
       if (run.child.exitCode !== null || run.child.signalCode !== null)
         return resolve();
@@ -4164,6 +4864,8 @@ function emitAccessChanged(sessionID) {
 var controller = new Controller((state) => {
   Promise.resolve().then(() => host.emit("android-devices-status", state)).catch(() => {});
 }, (transportChanged) => {
+  if (transportChanged)
+    simulator.bindingLost(controller.state.selectedSerial);
   const sessionID = grants.clear() ?? failedAccess?.sessionID;
   failedAccess = undefined;
   if (sessionID && (transportChanged || controller.owns(controller.state.selectedSerial ?? "")))
@@ -4262,7 +4964,7 @@ function agentAccess(res, url) {
 }
 function canonicalDirectory(directory) {
   try {
-    if (typeof directory !== "string" || !isAbsolute2(directory))
+    if (typeof directory !== "string" || !isAbsolute3(directory))
       return null;
     const root = realpathSync(directory);
     return statSync2(root).isDirectory() ? root : null;
@@ -4272,6 +4974,9 @@ function canonicalDirectory(directory) {
 }
 var simulatorState = () => ({
   runID: simulator.runID,
+  available: simulator.available,
+  formFactor: simulator.formFactor,
+  transportID: simulator.blankTransportID,
   ...simulator.state
 });
 async function simulatorBind(req, res) {
@@ -4508,7 +5213,7 @@ async function route(req, res) {
   if (action)
     return agent(req, res, action);
   if (req.headers.authorization !== `Bearer ${token}`) {
-    return send(res, 401, url.pathname === "/agent-access" || url.pathname.startsWith("/avds") || url.pathname === "/mirror/freeze" || url.pathname === "/mirror/recording" || url.pathname === "/mirror/gesture-mode" ? { message: "Unauthorized." } : { error: "unauthorized" });
+    return send(res, 401, url.pathname === "/agent-access" || url.pathname.startsWith("/avds") || url.pathname === "/mirror/freeze" || url.pathname === "/mirror/recording" || url.pathname === "/mirror/gesture-mode" || url.pathname === "/mirror/show-taps" ? { message: "Unauthorized." } : { error: "unauthorized" });
   }
   if (key === "GET /avds")
     return send(res, 200, await avds.list());
@@ -4548,14 +5253,15 @@ async function route(req, res) {
   if (key === "POST /avds/start" || key === "POST /avds/stop") {
     const value = await json(req);
     const field = key === "POST /avds/start" ? "name" : "runID";
-    if (!value || Object.keys(value).length !== 1 || typeof value[field] !== "string" || !value[field]) {
+    const sessionID = value?.sessionID;
+    if (!value || typeof value[field] !== "string" || !value[field] || Object.keys(value).some((property) => property !== field && !(field === "name" && property === "sessionID")) || sessionID != null && !validSession(sessionID)) {
       return send(res, 400, { message: "Invalid virtual device request." });
     }
     if (shuttingDown)
       return send(res, 503, { message: "Android Devices is shutting down." });
     try {
       if (field === "name") {
-        const runID = await avds.start(value.name);
+        const runID = await avds.start(value.name, sessionID ?? null);
         return send(res, 200, { ok: true, runID });
       }
       avds.stop(value.runID);
@@ -4593,6 +5299,11 @@ async function route(req, res) {
     }
     if (!ready || waitingBlocked())
       return unavailable2();
+    await avds.waitForLaunchReport(runID, device.name);
+    if (aborted(req, res))
+      return;
+    if (waitingBlocked())
+      return unavailable2();
     return serial(async () => {
       const blocked = () => shuttingDown || aborted(req, res) || !avds.isRunning(runID, device.name) || controller.mirrorRevision() !== revision || mirrorRequests > 1 || simulator.state.status === "starting" || controller.owns(device.serial) || simulator.blocksSelection(device.serial);
       if (blocked() || mirrorRequests)
@@ -4607,7 +5318,13 @@ async function route(req, res) {
         }
         if (blocked() || !current || current.transportID !== transportID || isStandaloneSimulator(current.fields))
           return unavailable2();
-        const status = await controller.select(device.serial, transportID, undefined, blocked);
+        const launchChat = avds.takeLaunchChat(runID, device);
+        const status = await controller.select(device.serial, transportID, launchChat ? (active) => {
+          if (shuttingDown || !avds.isRunning(runID, device.name) || active.serial !== device.serial || active.transportID !== transportID)
+            return;
+          publishAccess(launchChat, active.target);
+          emitAccessChanged(launchChat);
+        } : undefined, blocked);
         if (aborted(req, res))
           return;
         return status === 200 ? send(res, 200, controller.state) : status === 409 || status === 400 ? unavailable2() : send(res, status, controller.state);
@@ -4622,6 +5339,28 @@ async function route(req, res) {
     return send(res, 200, simulatorState());
   if (key === "POST /simulator/bind")
     return simulatorBind(req, res);
+  if (key === "POST /simulator/start") {
+    const value = await json(req);
+    const formFactor = value?.formFactor;
+    const sessionID = value?.sessionID;
+    if (!value || Object.keys(value).some((property) => property !== "formFactor" && property !== "sessionID") || sessionID != null && !validSession(sessionID) || formFactor !== "phone" && formFactor !== "wear" && formFactor !== "tv") {
+      return send(res, 400, { message: "Invalid Simulator form factor." });
+    }
+    const unavailable2 = () => shuttingDown || mirrorRequests > 0 || !!activeInstall;
+    const busy2 = () => send(res, 409, { message: "Wait for the current mirroring or APK operation to finish." });
+    if (aborted(req, res))
+      return;
+    if (unavailable2())
+      return busy2();
+    return serial(() => {
+      if (aborted(req, res))
+        return;
+      if (unavailable2())
+        return busy2();
+      const result = simulator.startBlank(formFactor, sessionID ?? null);
+      return send(res, result.status, result.status === 202 ? simulatorState() : { message: result.message });
+    });
+  }
   if (key === "POST /simulator/stop") {
     const value = await json(req);
     if (!value || Object.keys(value).length !== 1 || typeof value.runID !== "string" || !value.runID) {
@@ -4661,9 +5400,10 @@ async function route(req, res) {
     return manualMirror(async () => {
       if (aborted(req, res))
         return;
-      const status = await controller.select(selected, transportID, ({ target }) => {
+      const status = await controller.select(selected, transportID, (active) => {
+        const { target } = active;
         if (controller.owns(selected)) {
-          const owner = simulator.ownerFor(selected);
+          const owner = simulator.ownerFor(active, sessionID);
           if (owner) {
             publishAccess(owner, target);
             emitAccessChanged(owner);
@@ -4681,7 +5421,7 @@ async function route(req, res) {
       send(res, 200, controller.state);
     });
   }
-  if (key === "POST /mirror/freeze" || key === "POST /mirror/recording" || key === "POST /mirror/gesture-mode") {
+  if (key === "POST /mirror/freeze" || key === "POST /mirror/recording" || key === "POST /mirror/gesture-mode" || key === "POST /mirror/show-taps") {
     const value = await json(req);
     const context = dockFrame(req);
     const target = value?.serial;
@@ -4691,6 +5431,18 @@ async function route(req, res) {
     }
     const permitted = () => !shuttingDown && !aborted(req, res) && mirrorRequests === 0;
     const changed = { message: "The mirror frame, device or viewer changed." };
+    if (key === "POST /mirror/show-taps") {
+      const { enabled } = value;
+      if (typeof enabled !== "boolean")
+        return send(res, 400, { message: "Invalid Show taps request." });
+      return serial(async () => {
+        if (aborted(req, res))
+          return;
+        const result = await simulator.setShowTaps(target, enabled, context, permitted);
+        if (!aborted(req, res))
+          return send(res, result.status, "message" in result ? { message: result.message } : { ok: true });
+      });
+    }
     if (key === "POST /mirror/gesture-mode") {
       const mode = value.mode;
       if (mode !== "buffered" && mode !== "live")
@@ -4723,7 +5475,7 @@ async function route(req, res) {
       res.once("close", onClose);
       const signal = AbortSignal.any([cancel.signal, shutdownSignal.signal]);
       try {
-        const starting = await serial(() => controller.beginRecording(target, context, signal, permitted));
+        const starting = await serial(() => controller.beginRecording(target, context, signal, permitted, simulator.canRecordNatively(controller.activeTarget()) ? (active, current) => simulator.beginNativeRecording(active, current) : undefined));
         const prepared = "ready" in starting ? await starting.ready : starting;
         const result = "acknowledge" in prepared ? prepared.acknowledge() : prepared;
         if (!aborted(req, res))
@@ -4767,7 +5519,7 @@ async function route(req, res) {
       const result = await controller.mirrorScreenshot(target);
       if (!result.data)
         return send(res, result.status, { message: result.message ?? "Could not capture the device screenshot." });
-      const path2 = join7(homedir6(), "Downloads", `android-screenshot-${randomUUID5()}.png`);
+      const path2 = join9(homedir6(), "Downloads", `android-screenshot-${randomUUID7()}.png`);
       try {
         await writeFile(path2, result.data, { flag: "wx", mode: 384 });
         return send(res, 200, { path: path2 });
@@ -4868,9 +5620,10 @@ async function shutdown() {
   for (const binding of launchBindings.values())
     binding.clear();
   launchBindings.clear();
+  const stoppingSimulator = simulator.stop();
   await activeInstall?.catch(() => {});
   await avds.shutdown();
-  await simulator.stop();
+  await stoppingSimulator;
   await controller.shutdown();
   server.close();
   process.exit(0);

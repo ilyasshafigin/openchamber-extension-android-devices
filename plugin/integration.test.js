@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -139,6 +139,14 @@ else if (args.includes("resolve-activity")) console.log(has("missing-launcher") 
   (has("foreign-launcher") ? "com.other.app" : args.at(-1)) + (has("nested-launcher") ? "/.Outer$Launcher" : "/.Launcher"));
 else if (args.includes("am")) console.log("Starting: Intent { cmp=" + args.at(-1) + " }");
 else if (args.includes("wm")) console.log("Physical size: 720x1280");
+else if (args.join(" ") === "-t 41 shell settings get system show_touches") {
+  console.log(has("show-touches") ? fs.readFileSync(process.env.TEST_LOG + ".show-touches", "utf8") : "null");
+}
+else if (args.length === 8 && args.slice(0, -1).join(" ") === "-t 41 shell settings put system show_touches" &&
+    (args[7] === "0" || args[7] === "1")) {
+  if (!has("ignore-show-touches")) fs.writeFileSync(process.env.TEST_LOG + ".show-touches", args[7]);
+  if (has("replace-after-show-touches")) fs.writeFileSync(process.env.TEST_LOG + ".replacement", "");
+}
 else if (args.includes("uiautomator")) {
   const output = () => console.log(has("dump") ? fs.readFileSync(process.env.TEST_LOG + ".dump", "utf8") :
     JSON.stringify({nodes: [{cls: "android.view.View", text: "Open", resourceId: "app:id/open",
@@ -160,16 +168,57 @@ else if (args.includes("screenrecord")) process.exit(1);
 const fs = require("node:fs");
 const log = process.env.TEST_LOG;
 const has = name => fs.existsSync(log + "." + name);
+const argv = process.argv.slice(2);
+const blank = argv[0] === "--headless";
+const formFactor = blank ? argv[argv.indexOf("--form-factor") + 1] : "phone";
+const native = has("native-control");
+const nativeLog = value => { if (native) fs.appendFileSync(log + ".native-log", JSON.stringify(value) + "\\n"); };
 fs.writeFileSync(log + ".started", JSON.stringify({
-  pid: process.pid, argv: process.argv.slice(2), cwd: process.cwd(), bytes: fs.readFileSync(process.argv[2], "utf8"),
+  pid: process.pid, argv, cwd: process.cwd(), ...(blank ? {} : { bytes: fs.readFileSync(argv[0], "utf8") }),
   leaked: Object.keys(process.env).filter(key => /^(OPENCHAMBER|OPENCODE)_/.test(key)),
 }));
 const stop = () => {
+  nativeLog({ op: "EOF" });
   fs.rmSync(log + ".online", { force: true });
   fs.appendFileSync(log + ".stopped", "EOF\\n");
   process.exit(0);
 };
 process.stdin.resume();
+if (has("control-status") || has("old-control") || native) {
+  let active = null;
+  const untilReleased = (marker, fn) => {
+    if (!has(marker)) return fn();
+    const timer = setInterval(() => { if (!has(marker)) { clearInterval(timer); fn(); } }, 10);
+  };
+  require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+    const { id, cmd, op, path, format, fps, maxSeconds } = JSON.parse(line);
+    if (typeof id !== "string" || !id.startsWith("android-devices-") || cmd !== "screenrecord") return;
+    nativeLog({ op, path, format, fps, maxSeconds });
+    const reply = result => JSON.stringify({ id, ok: true, result });
+    if (op === "status") {
+      fs.writeFileSync(log + ".control-probed", id);
+      const current = has("native-foreign") ? "/sensitive/competing.mp4" : active;
+      console.log(has("old-control") ? JSON.stringify({ id, ok: false, error: "raw unsupported command" })
+        : reply(current ? { state: "recording", format: "mp4", path: current } : { state: "idle" }));
+    } else if (native && op === "start" && format === "mp4" && fps === 15 && maxSeconds === 600) {
+      active = path;
+      const bytes = Buffer.from("000000186674797069736f6d0000020069736f6d61766331000000086d646174", "hex");
+      fs.writeFileSync(path, has("native-invalid-file") ? "not an MP4" : bytes);
+      untilReleased("native-hold-start", () => {
+        const started = reply({ state: "recording", format, path });
+        if (has("native-auto")) {
+          active = null;
+          const event = JSON.stringify({ event: "screenrecord", state: "stopped", format, path });
+          process.stdout.write(started + "\\n" + event + "\\n" + event + "\\n");
+        } else console.log(started);
+      });
+    } else if (native && op === "stop" && active) {
+      const path = active;
+      active = null;
+      untilReleased("native-hold-stop", () => console.log(reply({ state: "stopped", format: "mp4", path })));
+    }
+  });
+}
 if (has("ignore-eof")) {
   const keepAlive = setInterval(() => {}, 1000);
   process.on("SIGTERM", () => {
@@ -185,7 +234,11 @@ const timer = setInterval(() => {
   const consolePort = has("collision") ? 5556 : 5554;
   if (!has("collision")) fs.writeFileSync(log + ".online", "");
   const device = { event: "device", serial: "emulator-" + consolePort, consolePort, adbPort: consolePort + 1,
-    formFactor: "phone" };
+    formFactor: has("wrong-form-factor") ? "wrong" : formFactor };
+  if (blank) {
+    console.log(JSON.stringify(device));
+    return;
+  }
   const installed = has("install-fail") ? { event: "installFailed", apk: "/sensitive", error: "raw-error" } :
     { event: "installed", package: has("wrong-package") ? "com.example;invalid" : "com.example.demo" };
   if (!has("hold-install")) console.log(JSON.stringify(device) + "\\n" + JSON.stringify(installed));
@@ -364,7 +417,7 @@ test("launch binding, mirror access, cadence and process cleanup", async () => {
   const marker = (name) => fixture(`log.${name}`);
   const resource = await bind();
   expect(resource.status).toBe(200);
-  expect(await resource.json()).toEqual({ status: "idle", runID: null, serial: null, message: null });
+  expect(await resource.json()).toEqual({ status: "idle", runID: null, serial: null, message: null, available: true });
   expect((await access()).enabled).toBe(false);
   const launchDescriptor = join(home, ".openchamber-android-devices-launch", `${sessionID}.json`);
   expect(statSync(launchDescriptor).mode & 0o777).toBe(0o600);
@@ -436,7 +489,7 @@ test("launch binding, mirror access, cadence and process cleanup", async () => {
   expect(await simulator()).toMatchObject({ runID: pending.runID, status: "starting" });
   rmSync(marker("hold-install"));
   await until(async () => (await simulator()).status === "running");
-  expect(await simulator()).toEqual({ runID: pending.runID, status: "running", serial: "emulator-5554", message: null });
+  expect(await simulator()).toEqual({ runID: pending.runID, status: "running", serial: "emulator-5554", message: null, available: true });
   expect((await (await request("/state")).json()).devices).toEqual([
     { serial: "one", label: "Test Phone (one)", transportID: "7" },
     { serial: "emulator-5554", label: "Android Simulator (emulator-5554)", transportID: "41" },
@@ -602,6 +655,326 @@ test("install requires a direct binding and permission, rechecks transport and s
     expect(existsSync(staged)).toBe(false);
   } finally {
     for (const name of ["avd", "avd-replacement", "install"]) rmSync(marker(name), { force: true });
+  }
+}, 20_000);
+
+test("Show taps requires a supported live owned mirror and verifies pinned settings readback", async () => {
+  mkdirSync(apkDir(), { recursive: true });
+  writeFileSync(fixtureApk(), "fake fixture");
+  expect((await bind()).status).toBe(200);
+  const marker = (name) => fixture(`log.${name}`);
+  const remove = (name) => rmSync(marker(name), { force: true });
+  const serial = "emulator-5554";
+  const writes = () => existsSync(fixture("log")) ? readFileSync(fixture("log"), "utf8")
+    .split("\n").filter((line) => line.includes('"put","system","show_touches"')).map((line) => JSON.parse(line)) : [];
+  const dock = (path, body, seq, viewer = "fixture-viewer", auth = hostHeaders.authorization) => fetch(base + path, {
+    method: "POST",
+    body: JSON.stringify(body),
+    headers: { ...hostHeaders, authorization: auth, "x-surface-viewer": viewer, "x-surface-frame-seq": String(seq) },
+  });
+  const show = (enabled, seq, viewer, auth) => dock("/mirror/show-taps", { serial, enabled }, seq, viewer, auth);
+  const stopOwned = async () => {
+    const state = await simulator();
+    if (state.runID) expect((await request("/simulator/stop", "POST", { runID: state.runID })).status).toBe(200);
+  };
+  const before = writes().length;
+  try {
+    expect((await show(true, 1)).status).toBe(409);
+    writeFileSync(marker("old-control"), "");
+    await pluginRun("launch");
+    let seq = await liveFrame();
+    await until(() => existsSync(marker("control-probed")));
+    expect(await simulator()).toMatchObject({ status: "running", serial });
+    expect(await simulator()).not.toHaveProperty("showTaps");
+    expect((await show(true, seq)).status).toBe(409);
+    expect(writes()).toHaveLength(before);
+    const oldID = readFileSync(marker("control-probed"), "utf8");
+    await stopOwned();
+    remove("old-control");
+    writeFileSync(marker("control-status"), "");
+    await pluginRun("launch");
+    await until(async () => (await simulator()).showTaps === false);
+    expect((await simulator()).nativeRecording).toBe(true);
+    expect(readFileSync(marker("control-probed"), "utf8")).not.toBe(oldID);
+    seq = await liveFrame();
+    expect((await show(true, seq, "fixture-viewer", "Bearer wrong")).status).toBe(401);
+    expect((await dock("/mirror/show-taps", { serial, enabled: true, extra: true }, seq)).status).toBe(400);
+    expect((await show(true, 1)).status).toBe(409);
+    expect((await request("/surface/control", "POST", { controller: "user", viewer: "fixture-viewer" })).status).toBe(200);
+    expect((await show(true, seq, "other-viewer")).status).toBe(409);
+    expect((await dock("/mirror/freeze", { serial, frozen: true }, seq)).status).toBe(200);
+    const frozen = await liveFrame();
+    expect((await show(true, frozen)).status).toBe(409);
+    expect((await dock("/mirror/freeze", { serial, frozen: false }, frozen)).status).toBe(200);
+    expect(writes()).toHaveLength(before);
+    seq = await liveFrame(frozen);
+    const result = await show(true, seq);
+    expect(result.status).toBe(200);
+    expect(await result.json()).toEqual({ ok: true });
+    expect((await simulator()).showTaps).toBe(true);
+    expect(writes().at(-1)).toEqual(["-t", "41", "shell", "settings", "put", "system", "show_touches", "1"]);
+    writeFileSync(marker("ignore-show-touches"), "");
+    expect((await show(false, await liveFrame())).status).toBe(502);
+    expect((await simulator()).showTaps).toBe(true);
+    remove("ignore-show-touches");
+    writeFileSync(marker("replace-after-show-touches"), "");
+    expect((await show(false, await liveFrame())).status).toBe(409);
+    expect((await simulator()).showTaps).toBe(true);
+  } finally {
+    await request("/surface/control", "POST", { controller: "none" });
+    await stopOwned();
+    for (const name of ["control-status", "control-probed", "old-control", "show-touches", "ignore-show-touches",
+      "replace-after-show-touches", "replacement"]) remove(name);
+  }
+}, 20_000);
+
+test("Record chooses native Simulator recording automatically, blocks Freeze and drains before child EOF", async () => {
+  mkdirSync(apkDir(), { recursive: true });
+  writeFileSync(fixtureApk(), "fake fixture");
+  expect((await bind()).status).toBe(200);
+  const marker = (name) => fixture(`log.${name}`);
+  const set = (name) => writeFileSync(marker(name), "");
+  const remove = (name) => rmSync(marker(name), { force: true });
+  const downloads = join(home, "Downloads");
+  const files = () => existsSync(downloads) ? readdirSync(downloads).filter((name) => /^android-recording-.*\.mp4$/.test(name)) : [];
+  const staging = () => readdirSync(downloads).filter((name) => name.startsWith(".android-simulator-recording-"));
+  const commands = () => existsSync(marker("native-log"))
+    ? readFileSync(marker("native-log"), "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [];
+  const count = (op) => commands().filter((command) => command.op === op).length;
+  const state = async () => (await request("/state")).json();
+  const serial = "emulator-5554";
+  const dock = (path, body, seq) => fetch(base + path, {
+    method: "POST", body: JSON.stringify({ serial, ...body }),
+    headers: { ...hostHeaders, "x-surface-viewer": "native-fixture", "x-surface-frame-seq": String(seq) },
+  });
+  const recording = (action, seq, fields = {}) => dock("/mirror/recording", { action, ...fields }, seq);
+  const start = async () => recording("start", await liveFrame());
+  const freeze = (seq, frozen = true) => dock("/mirror/freeze", { frozen }, seq);
+  const ffmpeg = fixture("ffmpeg");
+  const initial = files().length;
+  set("native-control");
+  try {
+    await pluginRun("launch");
+    await until(async () => (await simulator()).nativeRecording === true);
+    expect((await recording("start", await liveFrame(), { mode: "simulator" })).status).toBe(400);
+    expect((await recording("start", await liveFrame(), { path: "/nope" })).status).toBe(400);
+    const first = await liveFrame();
+    expect((await freeze(first)).status).toBe(200);
+    const held = await liveFrame();
+    const frozenStart = await recording("start", held);
+    expect(frozenStart.status).toBe(409);
+    expect(await frozenStart.json()).toEqual({ message: "Resume the mirror before recording." });
+    expect(count("start")).toBe(0);
+    expect((await freeze(held, false)).status).toBe(200);
+    await liveFrame(held);
+    set("native-foreign");
+    expect((await start()).status).toBe(409);
+    expect(count("start")).toBe(0);
+    expect(count("stop")).toBe(0);
+    remove("native-foreign");
+    await until(() => staging().length === 0);
+
+    expect((await start()).status).toBe(200);
+    expect(await state()).toMatchObject({ recording: true, recordingMode: "simulator" });
+    expect((await start()).status).toBe(409);
+    const command = commands().find(({ op }) => op === "start");
+    expect(command).toMatchObject({ format: "mp4", fps: 15, maxSeconds: 600 });
+    expect(command.path.startsWith(join(downloads, ".android-simulator-recording-"))).toBe(true);
+    expect(statSync(join(command.path, "..")).mode & 0o777).toBe(0o700);
+    const seq = await liveFrame();
+    expect((await freeze(seq)).status).toBe(409);
+    expect(count("stop")).toBe(0);
+    set("native-hold-stop");
+    const saving = recording("stop", await liveFrame());
+    await until(() => count("stop") === 1);
+    expect((await freeze(await liveFrame())).status).toBe(409);
+    remove("native-hold-stop");
+    const saved = await saving;
+    expect(saved.status).toBe(200);
+    const { path: output } = await saved.json();
+    expect(readFileSync(output).toString("ascii", 4, 8)).toBe("ftyp");
+    expect((await freeze(await liveFrame())).status).toBe(200);
+    const frozen = await liveFrame();
+    expect((await freeze(frozen, false)).status).toBe(200);
+    await liveFrame(frozen);
+
+    set("native-auto");
+    expect((await start()).status).toBe(200);
+    await until(() => files().length === initial + 2);
+    await until(async () => (await state()).recording === false);
+    expect(count("stop")).toBe(1);
+    remove("native-auto");
+
+    set("native-hold-start");
+    const starting = start();
+    await until(() => count("start") === 3);
+    const pending = await until(async () => {
+      const current = await state();
+      return current.recordingStartID && current;
+    });
+    expect(pending.recordingMode).toBe("simulator");
+    expect(pending.recording).not.toBe(true);
+    expect((await freeze(await liveFrame())).status).toBe(409);
+    expect((await recording("cancel", await liveFrame(), { startID: pending.recordingStartID })).status).toBe(200);
+    expect((await start()).status).toBe(409);
+    expect(count("stop")).toBe(1);
+    remove("native-hold-start");
+    expect((await starting).status).toBe(409);
+    await until(() => count("stop") === 2 && staging().length === 0);
+    expect(files()).toHaveLength(initial + 2);
+
+    set("native-invalid-file");
+    expect((await start()).status).toBe(200);
+    expect((await recording("stop", await liveFrame())).status).toBe(502);
+    expect(files()).toHaveLength(initial + 2);
+    expect(staging()).toHaveLength(0);
+    remove("native-invalid-file");
+
+    expect((await start()).status).toBe(200);
+    set("native-hold-stop");
+    const stopping = request("/simulator/stop", "POST", { runID: (await simulator()).runID });
+    await until(() => count("stop") === 4);
+    expect(await simulator()).toMatchObject({ status: "stopping" });
+    expect((await access()).enabled).toBe(false);
+    expect(count("EOF")).toBe(0);
+    remove("native-hold-stop");
+    expect((await stopping).status).toBe(200);
+    expect(commands().slice(-2).map(({ op }) => op)).toEqual(["stop", "EOF"]);
+    expect(files()).toHaveLength(initial + 3);
+    expect(staging()).toHaveLength(0);
+
+    remove("native-control");
+    remove("control-probed");
+    set("old-control");
+    writeFileSync(ffmpeg, `#!${process.execPath}
+const fs = require("node:fs");
+const output = process.argv.at(-1);
+if (!output.endsWith(".mp4")) process.exit(1);
+fs.writeFileSync(output, "legacy frame recording");
+process.stdin.resume();
+process.stdin.on("end", () => process.exit(0));
+`, { mode: 0o755 });
+    await pluginRun("launch");
+    await until(() => existsSync(marker("control-probed")));
+    expect(await simulator()).not.toHaveProperty("nativeRecording");
+    expect((await start()).status).toBe(200);
+    expect(await state()).toMatchObject({ recording: true, recordingMode: "frames" });
+    expect((await freeze(await liveFrame())).status).toBe(409);
+    const legacy = await recording("stop", await liveFrame());
+    expect(legacy.status).toBe(200);
+    expect(readFileSync((await legacy.json()).path, "utf8")).toBe("legacy frame recording");
+  } finally {
+    for (const name of ["native-hold-start", "native-hold-stop"]) remove(name);
+    const { runID } = await simulator();
+    if (runID) await request("/simulator/stop", "POST", { runID });
+    for (const name of ["native-control", "native-log", "native-foreign", "native-auto", "native-invalid-file", "old-control", "control-probed"]) remove(name);
+    rmSync(ffmpeg, { force: true });
+  }
+}, 20_000);
+
+test("blank Simulator power uses fixed forms and grants only its launch chat after the first frame", async () => {
+  const marker = (name) => fixture(`log.${name}`);
+  const start = (formFactor, id) => request("/simulator/start", "POST", { formFactor, sessionID: id });
+  const serial = "emulator-5554";
+  const select = (transportID, id = sessionID) => request("/select", "POST", { serial, transportID, sessionID: id });
+  const executable = fixture("android-simulator");
+  const stop = async () => {
+    const { runID } = await simulator();
+    if (runID) expect((await request("/simulator/stop", "POST", { runID })).status).toBe(200);
+  };
+  try {
+    rmSync(marker("started"), { force: true });
+    expect((await simulator()).available).toBe(true);
+    expect(existsSync(marker("started"))).toBe(false);
+    chmodSync(executable, 0o644);
+    expect((await simulator()).available).toBe(false);
+    expect((await start("phone")).status).toBe(503);
+    chmodSync(executable, 0o755);
+    for (const value of [{}, { formFactor: "watch" }, { formFactor: "--adb" }, { formFactor: "phone", sessionID: "bad/chat" },
+      { formFactor: "phone", sessionID: [] }, { formFactor: "tv", sessionID, transportID: "41" },
+      { formFactor: "tv", apkPath: "app.apk" }]) {
+      expect((await request("/simulator/start", "POST", value)).status).toBe(400);
+    }
+    expect((await fetch(`${base}/simulator/start`, { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ formFactor: "phone" }) })).status).toBe(401);
+    expect(existsSync(marker("started"))).toBe(false);
+    expect((await request("/select", "POST", { serial: "one", transportID: "7", sessionID })).status).toBe(200);
+    expect((await start("phone")).status).toBe(409);
+    expect((await request("/stop", "POST")).status).toBe(200);
+
+    writeFileSync(marker("wrong-form-factor"), "");
+    expect((await start("tv")).status).toBe(202);
+    await until(async () => (await simulator()).status === "error");
+    expect((await simulator()).message).toContain("form factor");
+    expect((await access()).enabled).toBe(false);
+    rmSync(marker("wrong-form-factor"));
+
+    for (const formFactor of ["phone", "wear", "tv"]) {
+      const offset = readFileSync(fixture("log"), "utf8").length;
+      writeFileSync(marker("hold-capture"), "");
+      const launchChat = formFactor === "phone" ? sessionID : formFactor === "tv" ? null : undefined;
+      const powering = await start(formFactor, launchChat);
+      expect(powering.status).toBe(202);
+      const starting = await powering.json();
+      expect(starting).toMatchObject({ status: "starting", formFactor, available: true, runID: expect.any(String) });
+      expect(starting).not.toHaveProperty("transportID");
+      expect((await start(formFactor)).status).toBe(409);
+      await until(async () => (await simulator()).transportID === "41");
+      expect(await simulator()).toMatchObject({ status: "starting", formFactor, transportID: "41" });
+      expect((await access()).enabled).toBe(false);
+      rmSync(marker("hold-capture"));
+      await until(async () => (await simulator()).status === "running");
+      expect(await simulator()).toMatchObject({ serial, runID: starting.runID, formFactor, transportID: "41" });
+      const started = JSON.parse(readFileSync(marker("started"), "utf8"));
+      expect(started).toMatchObject({ cwd: home,
+        argv: ["--headless", "--adb", "--control", "stdio", "--network", "offline", "--form-factor", formFactor], leaked: [] });
+      expect(started).not.toHaveProperty("bytes");
+      const adb = readFileSync(fixture("log"), "utf8").slice(offset);
+      expect(adb).toContain('["-t","41","exec-out","screencap","-p"]');
+      expect(adb).not.toMatch(/"pm"|"am"|"install"|"-s","emulator-5554"/);
+      expect((await access()).enabled).toBe(!!launchChat);
+      expect((await start("tv")).status).toBe(409);
+
+      if (formFactor === "phone") {
+        const launchAccess = await access();
+        expect(launchAccess).toMatchObject({ enabled: true, serial });
+        expect((await access(otherSessionID)).enabled).toBe(false);
+        expect((await select("42")).status).toBe(409);
+        expect(await access()).toEqual(launchAccess);
+        expect((await select("41", otherSessionID)).status).toBe(200);
+        expect((await access()).enabled).toBe(false);
+        const ownerAccess = await access(otherSessionID);
+        expect(ownerAccess).toMatchObject({ enabled: true, serial });
+        const { token } = JSON.parse(readFileSync(join(home, ".openchamber-android-devices", `${otherSessionID}.json`), "utf8"));
+        // Plugin ancestor resolution is exercised separately by the verified-descendants test;
+        // the extension service receives the owner grant and the authorized caller ID.
+        const read = (kind, owner, caller = owner) => fetch(`${base}/agent/${kind}`, {
+          headers: { authorization: `Bearer ${token}`, "x-android-session": owner, "x-android-caller": caller },
+        });
+        const owner = await read("layout", otherSessionID);
+        expect(owner.status).toBe(200);
+        expect(await owner.json()).toMatchObject({ target: ownerAccess.target });
+        const descendant = await read("screenshot", otherSessionID, "sesBlankChild");
+        expect(descendant.status).toBe(200);
+        expect(Buffer.from(await descendant.arrayBuffer()).toString("base64")).toBe(png);
+        expect((await read("layout", sessionID)).status).toBe(401);
+        writeFileSync(marker("replacement"), "");
+        await until(async () => !(await access(otherSessionID)).enabled);
+        expect((await select("42")).status).toBe(409);
+        expect((await access()).enabled).toBe(false);
+      }
+      await stop();
+      rmSync(marker("replacement"), { force: true });
+      expect(await simulator()).not.toHaveProperty("formFactor");
+      expect(await simulator()).not.toHaveProperty("transportID");
+      expect((await access()).enabled).toBe(false);
+      expect((await access(otherSessionID)).enabled).toBe(false);
+    }
+  } finally {
+    chmodSync(executable, 0o755);
+    for (const name of ["hold-capture", "replacement", "wrong-form-factor"]) rmSync(marker(name), { force: true });
+    await stop();
+    await request("/stop", "POST");
   }
 }, 20_000);
 

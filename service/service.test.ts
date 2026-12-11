@@ -294,6 +294,28 @@ else if (args.includes("screencap")) {
 const args = process.argv.slice(2);
 if (args[0] === "-list-avds") console.log("Pixel_8");
 else if (args[0] === "-avd") {
+  const fs = require("node:fs");
+  fs.appendFileSync(process.env.TEST_LOG, JSON.stringify(["emulator-launch", ...args]) + "\\n");
+  const report = args.indexOf("-report-console");
+  if (report !== -1 && fs.existsSync(process.env.TEST_DEVICES + "-avd-report")) {
+    const value = fs.readFileSync(process.env.TEST_DEVICES + "-avd-report", "utf8");
+    const match = /^unix:(.*),max=[0-9]+$/.exec(args[report + 1]);
+    if (!match) process.exit(2);
+    if (value !== "absent") {
+      const send = (text) => {
+        const socket = require("node:net").createConnection({ path: match[1] });
+        socket.on("error", () => process.exit(2));
+        socket.once("connect", () => socket.end(text));
+      };
+      if (value === "delayed") {
+        const timer = setInterval(() => {
+          if (!fs.existsSync(process.env.TEST_DEVICES + "-avd-release-report")) return;
+          clearInterval(timer);
+          send("5554");
+        }, 10);
+      } else send(value);
+    }
+  }
   process.on("SIGTERM", () => process.exit(0));
   setInterval(() => {}, 1000);
 }
@@ -824,10 +846,15 @@ describe("service with fake executables", () => {
     let runID = "";
     try {
       expect((await fetch(base + "/avds/mirror", { method: "POST" })).status).toBe(401);
+      appendFileSync(join(dir, "log"), "");
+      const before = countCommands('"emulator-launch"');
       const started = await request("/avds/start", "POST", { name: "Pixel_8" });
       expect(started.status).toBe(200);
       ({ runID } = await started.json() as { runID: string });
       expect(runID).toBeTruthy();
+      await waitForCommand('"emulator-launch"', before);
+      expect(commandLog().split("\n").filter((line) => line.startsWith('["emulator-launch"')).at(-1))
+        .toBe('["emulator-launch","-avd","Pixel_8","-no-window"]');
       const mirror = (id: string, extra = {}) => request("/avds/mirror", "POST", { runID: id, ...extra });
       expect((await mirror(runID, { sessionID: session })).status).toBe(400);
       expect((await mirror(runID, { quality: 2 })).status).toBe(400);
@@ -855,6 +882,117 @@ describe("service with fake executables", () => {
       writeFileSync(join(dir, "devices"), "one\ntwo\n");
     }
   });
+  test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
+    "AVD power grants only its reported fresh first frame once", async () => {
+      const report = join(dir, "devices-avd-report");
+      const releaseReport = join(dir, "devices-avd-release-report");
+      const devices = join(dir, "devices");
+      const hang = join(dir, "hang");
+      const jpegNow = join(dir, "jpeg-now");
+      const replacement = join(dir, "replacement");
+      const start = (value: object) => request("/avds/start", "POST", { name: "Pixel_8", ...value });
+      const launchCount = () => countCommands('"emulator-launch"');
+      const launches = () => commandLog().trim().split("\n").filter((line) => line.startsWith('["emulator-launch"'));
+      const mirror = (runID: string) => request("/avds/mirror", "POST", { runID });
+      let runID: string | undefined;
+      try {
+        await resetNewTestState();
+        for (const value of [{ sessionID: [] }, { sessionID: "../session" }, { sessionID: session, avd: "two" }]) {
+          expect((await start(value)).status).toBe(400);
+        }
+        expect((await fetch(base + "/avds/start", { method: "POST" })).status).toBe(401);
+        for (const scenario of [
+          { port: "5554", serial: "emulator-5554", grant: true },
+          { port: "delayed", serial: "emulator-5554", grant: true },
+          { port: "delayed", serial: "emulator-5554", reportAfterMirror: true },
+          { port: "5554", serial: "emulator-5556" },
+          { port: "5554", serial: "emulator-5554", preexisting: true },
+          { port: "5554\n", serial: "emulator-5554" },
+          { port: "absent", serial: "emulator-5554" },
+          { port: "5554", serial: "emulator-5554", replaceEarly: true },
+          { port: "5554", serial: "emulator-5554", stopEarly: true },
+        ]) {
+          await waitForAvdIdle();
+          writeFileSync(devices, scenario.preexisting ? `one\n${scenario.serial}\n` : "one\n");
+          writeFileSync(report, scenario.port);
+          writeFileSync(hang, "");
+          const before = launchCount();
+          const started = await start({ sessionID: session });
+          expect(started.status).toBe(200);
+          ({ runID } = await started.json() as { runID: string });
+          const id = runID;
+          await waitForCommand('"emulator-launch"', before);
+          const args = JSON.parse(launches().at(-1)!) as string[];
+          expect(args.slice(1, 5)).toEqual(["-avd", "Pixel_8", "-no-window", "-report-console"]);
+          const target = args[5].match(/^unix:(.*),max=[0-9]+$/);
+          expect(target).not.toBeNull();
+          const socket = target![1];
+          const pendingReport = scenario.port === "absent" || scenario.port === "delayed";
+          if (!pendingReport) {
+            for (let i = 0; i < 50 && existsSync(socket); i++) await Bun.sleep(10);
+            expect(existsSync(socket)).toBe(false);
+          } else {
+            expect(statSync(join(socket, "..")).mode & 0o777).toBe(0o700);
+          }
+          expect(await access()).toMatchObject({ enabled: false });
+          writeFileSync(devices, `one\n${scenario.serial}\n`);
+          const displays = countCommands('"wm"');
+          const mirroring = mirror(id);
+          if (scenario.port === "delayed" && !scenario.reportAfterMirror) {
+            await waitForCommand('"wm"', displays);
+            expect(existsSync(socket)).toBe(true);
+            await Bun.sleep(60);
+            writeFileSync(releaseReport, "");
+          }
+          expect((await mirroring).status).toBe(200);
+          expect(await access()).toMatchObject({ enabled: false });
+          if (scenario.port === "absent" || scenario.reportAfterMirror) expect(existsSync(socket)).toBe(true);
+          if (scenario.reportAfterMirror) {
+            // Manual mirroring already consumed the chat binding but must not
+            // break the child's later report handshake.
+            writeFileSync(releaseReport, "");
+            for (let i = 0; i < 50 && existsSync(socket); i++) await Bun.sleep(10);
+            expect(existsSync(socket)).toBe(false);
+          }
+          if (scenario.stopEarly) {
+            expect((await request("/avds/stop", "POST", { runID: id })).status).toBe(200);
+            runID = undefined;
+          }
+          if (scenario.replaceEarly) {
+            writeFileSync(replacement, "");
+            expect(await (await request("/state")).json()).toMatchObject({ selectedSerial: null });
+            rmSync(replacement);
+          } else {
+            writeFileSync(jpegNow, "");
+            await frame();
+          }
+          expect(await access()).toMatchObject({ enabled: !!scenario.grant });
+          expect(await access("sesOther")).toMatchObject({ enabled: false });
+          if (scenario.port !== "absent") expect(existsSync(socket)).toBe(false);
+          expect((await request("/stop", "POST")).status).toBe(200);
+          expect(await access()).toMatchObject({ enabled: false });
+          if (scenario.grant) {
+            expect((await mirror(id)).status).toBe(200);
+            await frame();
+            expect(await access()).toMatchObject({ enabled: false });
+            expect((await request("/stop", "POST")).status).toBe(200);
+          }
+          if (runID) expect((await request("/avds/stop", "POST", { runID })).status).toBe(200);
+          expect(existsSync(socket)).toBe(false);
+          runID = undefined;
+          if (scenario.stopEarly) expect((await mirror(id)).status).toBe(409);
+          rmSync(jpegNow, { force: true });
+          rmSync(hang, { force: true });
+          rmSync(releaseReport, { force: true });
+        }
+      } finally {
+        await request("/stop", "POST");
+        if (runID) await request("/avds/stop", "POST", { runID });
+        for (const file of [report, releaseReport, hang, jpegNow, replacement]) rmSync(file, { force: true });
+        writeFileSync(devices, "one\ntwo\n");
+        await waitForAvdIdle();
+      }
+    }, 20_000);
   test("AVD automatic mirroring retries a screen size that is not ready", async () => {
     let runID = "";
     try {
@@ -1192,7 +1330,7 @@ describe("service with fake executables", () => {
       await resetNewTestState();
     }
   });
-  test("mirror recording saves into Downloads, stops while frozen and finalizes on transport loss", async () => {
+  test("mirror recording saves into Downloads, blocks Freeze and finalizes on transport loss", async () => {
     await resetNewTestState();
     const replacement = join(dir, "replacement");
     const noTransport = join(dir, "no-transport");
@@ -1217,20 +1355,20 @@ describe("service with fake executables", () => {
       const started = await record(start, headers);
       expect(started.status).toBe(200);
       expect(await started.json()).toEqual({ ok: true });
-      expect(await (await request("/state")).json()).toMatchObject({ recording: true });
+      expect(await (await request("/state")).json()).toMatchObject({ recording: true, recordingMode: "frames" });
       expect((await record(start, headers)).status).toBe(409);
-      expect((await request("/mirror/freeze", "POST", { serial: "one", frozen: true }, headers)).status).toBe(200);
+      expect((await request("/mirror/freeze", "POST", { serial: "one", frozen: true }, headers)).status).toBe(409);
       expect((await record(stop, context(seq + 1000))).status).toBe(409);
       const stopped = await record(stop, headers);
       expect(stopped.status).toBe(200);
       const { path } = await stopped.json() as { path: string };
       expect(path).toStartWith(downloads + "/");
       expect(readFileSync(path, "utf8")).toBe("fake-mp4");
-      expect(await (await request("/state")).json()).toMatchObject({ recording: false, frozen: true });
+      expect(await (await request("/state")).json()).toMatchObject({ recording: false, frozen: false });
+      expect((await request("/mirror/freeze", "POST", { serial: "one", frozen: true }, headers)).status).toBe(200);
 
       expect((await selectOne()).status).toBe(200);
       const next = await frame(seq);
-      expect((await request("/mirror/freeze", "POST", { serial: "one", frozen: true }, context(next))).status).toBe(200);
       expect((await record(start, context(next))).status).toBe(200);
       const previous = outputs().length;
       writeFileSync(replacement, "");
@@ -1308,7 +1446,7 @@ describe("service with fake executables", () => {
     const recording = (action: string, n = seq, extra = {}, viewer?: string) =>
       request("/mirror/recording", "POST", { serial: "one", action, ...extra }, context(n, viewer));
     const owner = (viewer = "raw-viewer") => request("/surface/control", "POST", { controller: "user", viewer });
-    const freeze = (n: number) => request("/mirror/freeze", "POST", { serial: "one", frozen: true }, context(n));
+    const freeze = (n: number, frozen = true) => request("/mirror/freeze", "POST", { serial: "one", frozen }, context(n));
     await owner();
     return {
       seq, recording, owner, freeze, newOutputs,
@@ -1322,7 +1460,7 @@ describe("service with fake executables", () => {
     };
   }
 
-  test("original mirror recording joins after frame eviction, captures through Freeze and saves on ADB EOF", async () => {
+  test("original mirror recording joins after frame eviction, blocks Freeze and saves on ADB EOF", async () => {
     const raw = await rawMirror();
     try {
       const starting = raw.recording("start");
@@ -1334,7 +1472,7 @@ describe("service with fake executables", () => {
       const fresh = await frame(raw.seq);
       expect(fresh).toBeGreaterThan(raw.seq + 128);
       expect((await raw.freeze(raw.seq)).status).toBe(409);
-      expect((await raw.freeze(fresh)).status).toBe(200);
+      expect((await raw.freeze(fresh)).status).toBe(409);
       raw.push(rawIdr, rawP1);
       expect((await starting).status).toBe(200);
       const active = await waitForRecordState((state) => state.recordingMode === "stream");
@@ -1362,15 +1500,20 @@ describe("service with fake executables", () => {
     } finally { await raw.close(); }
   });
 
-  test("original mirror recording still joins live H264 behind a frozen PNG preview", async () => {
+  test("original mirror recording joins live H264 behind a PNG preview after Resume", async () => {
     const raw = await rawMirror();
     const snapshots = join(dir, "snapshots");
     try {
       writeFileSync(snapshots, "");
       // The fake live video publishes one JPEG; the quiet preview eventually
       // shows a PNG while the same pinned ADB stream remains open.
+      expect((await raw.freeze(raw.seq)).status).toBe(200);
+      const blocked = await raw.recording("start");
+      expect(blocked.status).toBe(409);
+      expect(await blocked.json()).toEqual({ message: "Resume the mirror before recording." });
+      expect((await raw.freeze(raw.seq, false)).status).toBe(200);
+      expect((await raw.recording("start")).status).toBe(409);
       const preview = await frame(raw.seq, "image/png");
-      expect((await raw.freeze(preview)).status).toBe(200);
       const starting = raw.recording("start", preview);
       await waitForRecordState((state) => state.recordingMode === "waiting");
       raw.push(rawIdr, rawP1);
@@ -1388,12 +1531,12 @@ describe("service with fake executables", () => {
     }
   });
 
-  test("waiting original mirror recording can be canceled while frozen and rejects viewer drift", async () => {
+  test("waiting original mirror recording blocks Freeze, can be canceled and rejects viewer drift", async () => {
     const raw = await rawMirror();
     try {
       const starting = raw.recording("start");
       const first = await waitForRecordState((state) => state.recordingMode === "waiting");
-      expect((await raw.freeze(raw.seq)).status).toBe(200);
+      expect((await raw.freeze(raw.seq)).status).toBe(409);
       expect((await raw.recording("cancel", raw.seq, { startID: first.recordingStartID }, "foreign")).status).toBe(409);
       expect((await raw.recording("cancel", raw.seq, { startID: first.recordingStartID })).status).toBe(200);
       expect((await starting).status).toBe(409);

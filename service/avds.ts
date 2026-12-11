@@ -2,12 +2,18 @@ import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as pause } from "node:timers/promises";
 import { adbInventory, childEnvironment, isStandaloneSimulator, simulatorTransport } from "./adb-inventory";
 import { AvdConsole, consolePort, supportsExternalAvdStop } from "./avd-console";
 import type { MirrorTransport } from "./controller";
 import { resolveInstallTarget, validAvdName, type InstallTarget } from "./install";
+import { prepareAvdStartReport, type AvdStartReport } from "./avd-start-report";
 
-type Owned = { name: string; runID: string; child: ChildProcess; status: "running" | "stopping" };
+type PendingGrant = { sessionID: string; baseline: Awaited<ReturnType<typeof adbInventory>> };
+type Owned = {
+  name: string; runID: string; child: ChildProcess; status: "running" | "stopping";
+  grant?: PendingGrant; report?: AvdStartReport;
+};
 type Device = { name: string; runID: string | null; status: "idle" | "running" | "stopping"; serial: string | null; transportID: string | null; externalStopTransportID?: string };
 type Connected = MirrorTransport & { externalStopTransportID?: string };
 type ExternalStop = {
@@ -20,6 +26,7 @@ type ExternalStop = {
 };
 const CONFIRMATION_MS = 15_000;
 const PREPARE_MS = 5_000;
+const REPORT_GRACE_MS = 400;
 const externalChanged = () => new Error("The external virtual device or confirmation changed. Refresh its status.");
 
 async function connectedAvds(names: Set<string>, signal?: AbortSignal) {
@@ -59,6 +66,7 @@ export class Avds {
   private owned = new Map<string, Owned>();
   private starting = new Set<string>();
   private closed = false;
+  private readonly reportAbort = new AbortController();
   private message: string | undefined;
   private external?: ExternalStop;
 
@@ -118,6 +126,35 @@ export class Avds {
     if (!this.isRunning(runID, run.name) || devices?.length !== 1) return null;
     const { serial, transportID } = devices[0];
     return { name: run.name, serial, transportID };
+  }
+
+  async waitForLaunchReport(runID: string, name: string) {
+    const run = this.owned.get(name);
+    if (!this.isRunning(runID, name) || !run?.grant || !run.report) return;
+    const timer = new AbortController();
+    try {
+      await Promise.race([run.report.settled, pause(REPORT_GRACE_MS, undefined, { signal: timer.signal })]);
+    } finally { timer.abort(); }
+  }
+
+  takeLaunchChat(runID: string, device: MirrorTransport & { name: string }) {
+    if (!this.isRunning(runID, device.name)) return;
+    const run = this.owned.get(device.name)!;
+    const grant = run.grant;
+    if (!grant) return;
+    // Consume only authorization. The emulator may not have reported yet;
+    // closing the listener now could abort a still-starting emulator.
+    delete run.grant;
+    if (run.report?.serial !== device.serial ||
+        grant.baseline.some((record) => record.serial === device.serial || record.transportID === device.transportID ||
+          record.fields.includes(`transport_id:${device.transportID}`))) return;
+    return grant.sessionID;
+  }
+
+  private closeLaunchReport(run: Owned) {
+    run.report?.close();
+    delete run.report;
+    delete run.grant;
   }
 
   private externalAllowed(slot: ExternalStop) {
@@ -187,18 +224,35 @@ export class Avds {
     } finally { this.releaseExternal(slot); }
   }
 
-  async start(name: string) {
+  async start(name: string, sessionID: string | null = null) {
     if (this.closed) throw new Error("Android Devices is shutting down.");
     if (this.starting.has(name) || this.owned.has(name)) throw new Error("This virtual device is already running or starting in Android Devices.");
     this.starting.add(name);
+    let report: AvdStartReport | undefined;
+    let retained = false;
     try {
       const { executable, names } = await this.discover();
       if (this.closed) throw new Error("Android Devices is shutting down.");
       if (!names.includes(name)) throw new Error("Virtual device not found. Refresh the list.");
-      const child = spawn(executable, ["-avd", name, "-no-window"], { env: childEnvironment(), stdio: "ignore" });
-      const run: Owned = { name, runID: randomUUID(), child, status: "running" };
+      let grant: PendingGrant | undefined;
+      if (sessionID && supportsExternalAvdStop()) {
+        report = await prepareAvdStartReport(this.reportAbort.signal);
+        if (report) {
+          try {
+            const signal = AbortSignal.any([this.reportAbort.signal, AbortSignal.timeout(600)]);
+            grant = { sessionID, baseline: await adbInventory(signal) };
+          } catch { report.close(); }
+        }
+      }
+      if (this.closed) throw new Error("Android Devices is shutting down.");
+      const listener = grant && report?.available ? report : undefined;
+      const child = spawn(executable, ["-avd", name, "-no-window", ...(listener ? ["-report-console", listener.argument] : [])],
+        { env: childEnvironment(), stdio: "ignore" });
+      const run: Owned = { name, runID: randomUUID(), child, status: "running", grant: listener ? grant : undefined, report: listener };
+      retained = !!listener;
       this.owned.set(name, run);
       child.once("exit", (code, signal) => {
+        this.closeLaunchReport(run);
         if (this.owned.get(name) !== run) return;
         this.owned.delete(name);
         if (run.status !== "stopping" && (signal || code !== 0)) {
@@ -210,6 +264,7 @@ export class Avds {
         child.once("spawn", resolve);
         child.once("error", () => reject(new Error(`Could not start emulator ${name}.`)));
       }).catch((error) => {
+        this.closeLaunchReport(run);
         if (this.owned.get(name) === run) this.owned.delete(name);
         this.message = error.message;
         this.changed();
@@ -218,7 +273,10 @@ export class Avds {
       this.message = undefined;
       this.changed();
       return run.runID;
-    } finally { this.starting.delete(name); }
+    } finally {
+      if (!retained) report?.close();
+      this.starting.delete(name);
+    }
   }
 
   stop(runID: string) {
@@ -226,13 +284,16 @@ export class Avds {
     if (!run || run.status !== "running") throw new Error("The owned emulator changed. Refresh its status.");
     if (!run.child.kill("SIGTERM")) throw new Error("Could not stop the owned emulator.");
     run.status = "stopping";
+    this.closeLaunchReport(run);
     this.changed();
   }
 
   async shutdown() {
     this.closed = true;
+    this.reportAbort.abort();
     if (this.external) this.releaseExternal(this.external);
     const runs = [...this.owned.values()];
+    for (const run of runs) this.closeLaunchReport(run);
     await Promise.all(runs.map((run) => new Promise<void>((resolve) => {
       if (run.child.exitCode !== null || run.child.signalCode !== null) return resolve();
       const timer = setTimeout(resolve, 2000);
