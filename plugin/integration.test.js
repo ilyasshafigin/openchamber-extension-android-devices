@@ -177,6 +177,16 @@ fs.writeFileSync(log + ".started", JSON.stringify({
   pid: process.pid, argv, cwd: process.cwd(), ...(blank ? {} : { bytes: fs.readFileSync(argv[0], "utf8") }),
   leaked: Object.keys(process.env).filter(key => /^(OPENCHAMBER|OPENCODE)_/.test(key)),
 }));
+if (has("diagnostic")) {
+  const mode = fs.readFileSync(log + ".diagnostic", "utf8");
+  const text = mode === "java" ? "compose-preview android-simulator: the simulator needs Java 21+" :
+    mode === "sdk" ? "compose-preview android-simulator: needs an Android SDK platform's android.jar" :
+    mode === "java-home" ? "ERROR: JAVA_HOME is set to an invalid directory: " :
+    mode === "java-path" ? "ERROR: JAVA_HOME is not set and no 'java' command could be found in your PATH." : "unrelated failure";
+  fs.writeSync(2, text.slice(0, 17));
+  fs.writeSync(2, text.slice(17) + " /sensitive/fake-path\\n");
+  process.exit(mode === "other" ? 23 : 1);
+}
 const stop = () => {
   nativeLog({ op: "EOF" });
   fs.rmSync(log + ".online", { force: true });
@@ -977,6 +987,52 @@ test("blank Simulator power uses fixed forms and grants only its launch chat aft
     await request("/stop", "POST");
   }
 }, 20_000);
+
+test("simulator diagnostics classify startup and unexpected exit without exposing stderr", async () => {
+  const marker = (name) => fixture("log." + name);
+  const start = () => request("/simulator/start", "POST", { formFactor: "phone", sessionID });
+  try {
+    for (const [mode, expected] of [["java", "requires Java 21"], ["java-home", "set JAVA_HOME"],
+      ["java-path", "set JAVA_HOME"], ["sdk", "requires an Android SDK platform"],
+      ["other", "exit code 23"]]) {
+      writeFileSync(marker("diagnostic"), mode);
+      expect((await start()).status).toBe(202);
+      const failed = await until(async () => {
+        const current = await simulator();
+        return current.status === "error" && current;
+      });
+      expect(failed.message).toContain(expected);
+      expect(JSON.stringify(failed)).not.toContain("/sensitive/fake-path");
+      expect(failed.runID).toBeNull();
+    }
+    rmSync(marker("diagnostic"));
+    expect((await start()).status).toBe(202);
+    await until(async () => (await simulator()).status === "running");
+    await until(async () => (await access()).enabled);
+    const pid = JSON.parse(readFileSync(marker("started"), "utf8")).pid;
+    process.kill(pid, "SIGKILL");
+    const failed = await until(async () => {
+      const current = await simulator();
+      return current.status === "error" && current;
+    });
+    expect(failed.message).toContain("signal SIGKILL");
+    expect(failed.runID).toBeNull();
+    expect((await access()).enabled).toBe(false);
+    rmSync(marker("online"), { force: true });
+    expect((await start()).status).toBe(202);
+    const running = await until(async () => {
+      const current = await simulator();
+      return current.status === "running" && current;
+    });
+    expect((await request("/simulator/stop", "POST", { runID: running.runID })).status).toBe(200);
+    expect(await simulator()).toMatchObject({ status: "idle", message: null, runID: null });
+  } finally {
+    rmSync(marker("diagnostic"), { force: true });
+    rmSync(marker("online"), { force: true });
+    const current = await simulator();
+    if (current.runID) await request("/simulator/stop", "POST", { runID: current.runID });
+  }
+}, 20000);
 
 test("rejects reused offline identities and cleans up on mirror takeover and service SIGTERM", async () => {
   mkdirSync(apkDir(), { recursive: true });

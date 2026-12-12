@@ -3755,7 +3755,7 @@ function androidSimulator() {
   }
 }
 var missingSimulator = "android-simulator CLI not found. Install android-simulator and add it to PATH.";
-function readStartup(child, signal, formFactor, onDevice) {
+function readStartup(child, signal, formFactor, onDevice, onFailure) {
   return new Promise((resolve, reject) => {
     const stdout = child.stdout;
     let pending = "";
@@ -3770,7 +3770,10 @@ function readStartup(child, signal, formFactor, onDevice) {
         resolve({ serial, packageName, partialLine: pending.length !== 0 });
       } else {
         stdout.resume();
-        reject(new Error(message ?? "Android Simulator did not report a valid simulator device and installation."));
+        const failure = message ?? "Android Simulator did not report a valid simulator device and installation.";
+        if (!signal.aborted)
+          onFailure(failure);
+        reject(new Error(failure));
       }
     };
     const data = (chunk) => {
@@ -3897,6 +3900,8 @@ class Simulator {
     }, 240000);
     const checkMirror = () => {
       signal.throwIfAborted();
+      if (job.childFailed)
+        throw new Error("Android Simulator exited unexpectedly.");
       if (launch.kind === "apk" && !launch.allowed()) {
         throw new Error("The chat directory or APK authorization changed during simulator startup.");
       }
@@ -3929,15 +3934,67 @@ class Simulator {
       ], {
         cwd: launch.kind === "apk" ? launch.directory : homedir3(),
         env: childEnvironment(),
-        stdio: ["pipe", "pipe", "ignore"],
+        stdio: ["pipe", "pipe", "pipe"],
         detached: true
       });
       job.child = child;
       child.stdin?.on("error", () => {});
+      let startup = true;
+      let line = "";
+      let hint;
+      const javaHint = "Android Simulator requires Java 21 or newer. Install a JDK and set JAVA_HOME to its directory, then try again.";
+      const prefixes = [
+        ["compose-preview android-simulator: the simulator needs Java 21+", javaHint],
+        ["ERROR: JAVA_HOME is set to an invalid directory: ", javaHint],
+        ["ERROR: JAVA_HOME is not set and no 'java' command could be found in your PATH.", javaHint],
+        ["compose-preview android-simulator: needs an Android SDK platform's android.jar", "Android Simulator requires an Android SDK platform with android.jar. Install an Android SDK platform and try again."]
+      ];
+      child.stderr.on("data", (chunk) => {
+        if (!startup || hint)
+          return;
+        for (const character of chunk.toString("utf8")) {
+          if (character === `
+`) {
+            line = "";
+            continue;
+          }
+          if (line === "\x00")
+            continue;
+          line += character;
+          const match = prefixes.find(([prefix]) => line === prefix);
+          if (match) {
+            hint = match[1];
+            line = "";
+            return;
+          }
+          if (!prefixes.some(([prefix]) => prefix.startsWith(line)))
+            line = "\x00";
+        }
+      });
+      child.stderr.on("error", () => {});
+      let closeResolve;
+      const closed = new Promise((resolve) => {
+        closeResolve = resolve;
+      });
+      child.once("close", closeResolve);
       const exited = () => {
+        if (job.childFailed || this.job !== job)
+          return;
         job.childFailed = true;
         job.native?.invalidate();
-        this.cleanup(job, "Android Simulator exited before the simulator was stopped.");
+        if (job.cleanup)
+          return;
+        const duringStartup = startup;
+        const diagnostic = async () => {
+          await Promise.race([closed, pause(200)]);
+          if (job.startupError)
+            return job.startupError;
+          if (duringStartup && child.exitCode === 1 && hint)
+            return hint;
+          const detail2 = child.signalCode ? ` (signal ${child.signalCode})` : child.exitCode !== null ? ` (exit code ${child.exitCode})` : "";
+          return `Android Simulator exited unexpectedly${detail2}.`;
+        };
+        this.cleanup(job, diagnostic());
       };
       child.on("error", exited);
       child.on("exit", exited);
@@ -3945,6 +4002,8 @@ class Simulator {
       child.stdout.on("end", exited);
       child.stdout.on("close", exited);
       const { serial, packageName, partialLine } = await readStartup(child, signal, launch.kind === "blank" ? launch.formFactor : undefined, (deviceSerial) => {
+        if (job.childFailed)
+          return;
         checkMirror();
         if (previous.some((record) => record.serial === deviceSerial)) {
           throw new Error("The reported simulator serial was already present in ADB.");
@@ -3952,6 +4011,8 @@ class Simulator {
         job.serial = deviceSerial;
         if (launch.kind === "apk")
           this.update("starting", deviceSerial, "Waiting for Android Simulator to install the APK…");
+      }, (message) => {
+        job.startupError = message;
       });
       job.control = new SimulatorControl(child.stdout, child.stdin, signal, partialLine, () => this.disableNative(job));
       child.stdout.resume();
@@ -4004,6 +4065,9 @@ class Simulator {
         }))
           throw new Error("Mirroring changed during simulator startup.");
         this.update("running", serial);
+        startup = false;
+        line = "";
+        hint = undefined;
         this.probeControls(job, pinned);
         break;
       }
@@ -4165,6 +4229,7 @@ class Simulator {
       const drained = !native || await waitForRecorder(native, 12000);
       if (!drained)
         native?.invalidate();
+      const message = error instanceof Promise ? await error : error;
       job.cancel.abort();
       if (native && !drained)
         await waitForRecorder(native, 500);
@@ -4179,7 +4244,7 @@ class Simulator {
         this.job = undefined;
       else
         job.cleanup = undefined;
-      this.update(closed && !error ? "idle" : "error", closed ? null : job.serial ?? null, closed ? error : "Could not confirm the simulator process stopped.");
+      this.update(closed && !message ? "idle" : "error", closed ? null : job.serial ?? null, closed ? message : "Could not confirm the simulator process stopped.");
     });
     return job.cleanup;
   }
