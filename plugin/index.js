@@ -14,7 +14,7 @@ const dimension = { type: "integer", minimum: 1, maximum: 65535 };
 const coordinate = { type: "number", minimum: 0, maximum: 1 };
 const observation = { target, width: dimension, height: dimension };
 const apkPath = { type: "string", minLength: 1, maxLength: 4096, description: "Ready APK path relative to the current chat checkout." };
-const avdName = { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9_.-]+(?![\\s\\S])", description: "Exact, case-sensitive name of an already running ordinary Android Virtual Device." };
+const avdName = { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9_.-]+$", description: "Exact, case-sensitive name of an already running ordinary Android Virtual Device." };
 const validApkPath = (value) => Buffer.byteLength(value) <= 4096 && !/[\x00-\x1f\x7f]/.test(value) &&
   !isAbsolute(value) && !win32.isAbsolute(value) && !value.includes("\\") && value.endsWith(".apk") &&
   !value.split("/").some((part) => part === ".." || part === "" || Buffer.byteLength(part) > 255);

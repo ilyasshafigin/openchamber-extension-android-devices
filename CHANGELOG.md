@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.1
+
+### Fixed
+
+- Make the `android_devices_install` tool schema compatible with XGrammar by
+  removing the regex lookahead from the `avd` parameter without changing which
+  AVD names are accepted.
+
 ## 0.6.0
 
 ### Added
